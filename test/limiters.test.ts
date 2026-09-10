@@ -193,3 +193,45 @@ describe("key isolation", () => {
     assert.equal(other.remaining, limit - 1);
   });
 });
+
+describe("clock skew between gateway instances", () => {
+  // `now` is each instance's own Date.now(). Behind a load balancer those
+  // clocks differ, so a request can arrive carrying a timestamp earlier than
+  // the one already stored. The script must never write that rewound value
+  // back, or the next request measures elapsed time from the wrong point and
+  // refills tokens nobody earned.
+  it("does not invent tokens when a request carries a stale timestamp", async () => {
+    const key = uniqueKey("skew");
+    const capacity = 10;
+    const now = Date.now();
+    const spend = (at: number) =>
+      client.tokenBucket(`tb:${key}`, String(capacity), "1", String(at), "1");
+
+    await spend(now); // instance A
+    await spend(now - 2000); // instance B, two seconds behind
+    const [, tokens] = await spend(now + 100); // instance A again, 100ms later
+
+    // Three tokens spent, ~0.1s of real refill earned: ~7.1 remain. Before the
+    // timestamp was clamped forward this returned 9 — two tokens conjured out
+    // of the skew, and it compounds on every alternation between instances.
+    assert.ok(
+      Number(tokens) < capacity - 2.5,
+      `bucket held ${tokens} tokens after spending 3 in ~100ms; ` +
+        `a rewound timestamp is refilling tokens that were never earned`
+    );
+  });
+
+  it("still refills normally when time moves forward", async () => {
+    const key = uniqueKey("skew-forward");
+    const capacity = 10;
+    const now = Date.now();
+    const spend = (at: number) =>
+      client.tokenBucket(`tb:${key}`, String(capacity), "10", String(at), "1");
+
+    await spend(now);
+    const [, tokens] = await spend(now + 500); // half a second at 10 tokens/s
+
+    // 9 after the first spend, +5 refilled, capped at capacity, then -1.
+    assert.equal(Number(tokens), capacity - 1);
+  });
+});

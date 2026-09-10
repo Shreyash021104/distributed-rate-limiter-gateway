@@ -59,7 +59,20 @@ end
 -- request needed.
 local reset_ms = math.ceil(((capacity - tokens) / refill_rate) * 1000)
 
-redis.call("HMSET", key, "tokens", tokens, "ts", now)
+-- Store the later of the two timestamps, never a rewound one.
+--
+-- `now` is each gateway instance's own Date.now(). Behind a load balancer,
+-- instance clocks differ by tens or hundreds of milliseconds, so a request
+-- routed to a lagging instance carries a `now` earlier than the `ts` already
+-- stored. Writing that back rewinds the bucket's clock, and the next request
+-- from an instance with a correct clock measures elapsed time from the
+-- rewound point and refills tokens that were never earned -- handing the
+-- caller quota above the configured rate, repeatedly, for as long as traffic
+-- alternates between instances. Clamping forward makes the stored timestamp
+-- monotonic, so skew can at worst cost a client a little refill, never
+-- invent any.
+local stored_ts = math.max(now, last_ts)
+redis.call("HMSET", key, "tokens", tokens, "ts", stored_ts)
 -- Let the key expire on its own once the bucket would be fully idle for a
 -- while, so we don't accumulate keys for API keys that stop sending traffic.
 redis.call("PEXPIRE", key, math.ceil((capacity / refill_rate) * 1000) + 1000)
