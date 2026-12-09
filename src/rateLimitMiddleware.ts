@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from "express";
 import { createHash } from "node:crypto";
 import type { Limiter } from "./limiters/types.js";
+import { policyFromLimiter, type RoutePolicy } from "./routePolicy.js";
 import {
   requestsTotal,
   requestDuration,
@@ -53,18 +54,74 @@ function failureReason(err: unknown): string {
   return "other";
 }
 
-export function rateLimitMiddleware(limiter: Limiter) {
+function isPolicy(value: Limiter | RoutePolicy): value is RoutePolicy {
+  return typeof (value as RoutePolicy).resolve === "function";
+}
+
+/**
+ * Rate-limit middleware for one route. Accepts either a full RoutePolicy
+ * (per-route fail mode, API-key tiers, required keys; built from the gateway
+ * config) or a bare Limiter, which behaves exactly as this middleware always
+ * did: fail open, anonymous callers keyed by IP.
+ */
+export function rateLimitMiddleware(limiterOrPolicy: Limiter | RoutePolicy) {
+  const policy = isPolicy(limiterOrPolicy) ? limiterOrPolicy : policyFromLimiter(limiterOrPolicy);
+  const route = policy.routeId || "default";
+
   return async (req: Request, res: Response, next: NextFunction) => {
     const start = process.hrtime.bigint();
-    const key = clientKey(req);
     const elapsedSeconds = () => Number(process.hrtime.bigint() - start) / 1e9;
+    const apiKey = req.header("x-api-key") || undefined;
+    const { tier, limiter, known } = policy.resolve(apiKey);
+    const algorithm = limiter.algorithm;
+
+    // Checked before Redis is touched: an unauthenticated caller should cost
+    // the gateway a hash and a Map lookup, not a round-trip to the store
+    // that every legitimate request depends on.
+    if (policy.requireApiKey && !known) {
+      requestsTotal.inc({ algorithm, outcome: "unauthorized", route, tier });
+      res.setHeader("WWW-Authenticate", 'ApiKey header="X-API-Key"');
+      res.status(401).json({
+        error: "Unauthorized",
+        message: apiKey ? "Unknown API key" : "This route requires an X-API-Key header",
+      });
+      return;
+    }
+
+    // Routes get separate budgets (a burst on /search must not eat /orders'
+    // quota), and tiers get separate buckets so a key moved from free to pro
+    // starts on the pro limit instead of inheriting a half-spent free bucket.
+    const key = policy.routeId ? `${policy.routeId}:${tier}:${clientKey(req)}` : clientKey(req);
 
     let result;
-    let outcome: "allowed" | "rejected" | "failed_open";
+    let outcome: "allowed" | "rejected";
     try {
       result = await limiter.check(key);
       outcome = result.allowed ? "allowed" : "rejected";
     } catch (err) {
+      const reason = failureReason(err);
+      limiterErrorsTotal.inc({ algorithm, reason, route });
+      res.setHeader("X-RateLimit-Enforced", "false");
+
+      if (policy.failMode === "closed") {
+        // Some routes (login, password reset, payments) would rather refuse
+        // than run unmetered: an outage of the limiter must not become an
+        // open door for credential stuffing. 503 with a short Retry-After
+        // says "try again shortly", which is honest: nothing is wrong with
+        // the request itself.
+        const failOutcome = "failed_closed";
+        requestsTotal.inc({ algorithm, outcome: failOutcome, route, tier });
+        limiterCheckDuration.observe({ algorithm, outcome: failOutcome }, elapsedSeconds());
+        observeOnFinish(res, algorithm, failOutcome, start);
+        console.error(`[${route}/${algorithm}] limiter check failed (${reason}), failing closed:`, err);
+        res.setHeader("Retry-After", "1");
+        res.status(503).json({
+          error: "Service Unavailable",
+          message: "Rate limiting is temporarily unavailable and this route is configured to fail closed",
+        });
+        return;
+      }
+
       // If the limiter can't reach Redis, fail open rather than taking the
       // whole gateway down with it — a rate limiter that's temporarily too
       // permissive is a much smaller incident than the gateway 500ing on
@@ -75,21 +132,18 @@ export function rateLimitMiddleware(limiter: Limiter) {
       // redis.ts), and that it's counted here. An uncounted fail-open is
       // arguably worse than a hard failure: the gateway silently stops
       // enforcing limits and every dashboard still shows green.
-      outcome = "failed_open";
-      const reason = failureReason(err);
-      limiterErrorsTotal.inc({ algorithm: limiter.algorithm, reason });
-      requestsTotal.inc({ algorithm: limiter.algorithm, outcome });
-      limiterCheckDuration.observe({ algorithm: limiter.algorithm, outcome }, elapsedSeconds());
-      observeOnFinish(res, limiter.algorithm, outcome, start);
-      console.error(`[${limiter.algorithm}] limiter check failed (${reason}), failing open:`, err);
-      res.setHeader("X-RateLimit-Enforced", "false");
+      const failOutcome = "failed_open";
+      requestsTotal.inc({ algorithm, outcome: failOutcome, route, tier });
+      limiterCheckDuration.observe({ algorithm, outcome: failOutcome }, elapsedSeconds());
+      observeOnFinish(res, algorithm, failOutcome, start);
+      console.error(`[${route}/${algorithm}] limiter check failed (${reason}), failing open:`, err);
       next();
       return;
     }
 
-    requestsTotal.inc({ algorithm: limiter.algorithm, outcome });
-    limiterCheckDuration.observe({ algorithm: limiter.algorithm, outcome }, elapsedSeconds());
-    observeOnFinish(res, limiter.algorithm, outcome, start);
+    requestsTotal.inc({ algorithm, outcome, route, tier });
+    limiterCheckDuration.observe({ algorithm, outcome }, elapsedSeconds());
+    observeOnFinish(res, algorithm, outcome, start);
 
     // Both the IETF draft names (RateLimit-*) and the de-facto legacy ones
     // (X-RateLimit-*) — clients in the wild read either, and emitting only
@@ -103,13 +157,14 @@ export function rateLimitMiddleware(limiter: Limiter) {
     res.setHeader("X-RateLimit-Limit", String(result.limit));
     res.setHeader("X-RateLimit-Remaining", String(remaining));
     res.setHeader("X-RateLimit-Reset", String(resetSeconds));
-    res.setHeader("X-RateLimit-Algorithm", limiter.algorithm);
+    res.setHeader("X-RateLimit-Algorithm", algorithm);
+    if (known) res.setHeader("X-RateLimit-Tier", tier);
 
     if (!result.allowed) {
       res.setHeader("Retry-After", String(Math.ceil(result.retryAfterMs / 1000)));
       res.status(429).json({
         error: "Too Many Requests",
-        algorithm: limiter.algorithm,
+        algorithm,
         retryAfterMs: result.retryAfterMs,
       });
       return;

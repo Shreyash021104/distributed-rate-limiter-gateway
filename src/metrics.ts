@@ -10,11 +10,18 @@ client.collectDefaultMetrics({ register: registry });
  *   and the request was let through unmetered. This is the one that matters
  *   operationally — it means the gateway is currently not enforcing
  *   anything, which nothing else in the system would otherwise reveal.
+ * - failed_closed: the limiter could not run and the route is configured to
+ *   reject rather than run unmetered (failMode "closed"), so it got a 503.
+ * - unauthorized: the route requires an API key and none (or an unknown one)
+ *   was sent. Never reaches Redis.
+ *
+ * `route` and `tier` come from the gateway config, so their cardinality is
+ * bounded by what the operator wrote, never by what clients send.
  */
 export const requestsTotal = new client.Counter({
   name: "gateway_requests_total",
   help: "Requests seen by the gateway, labeled by algorithm and rate-limit outcome",
-  labelNames: ["algorithm", "outcome"] as const,
+  labelNames: ["algorithm", "outcome", "route", "tier"] as const,
   registers: [registry],
 });
 
@@ -43,14 +50,14 @@ export const requestDuration = new client.Histogram({
 
 export const limiterErrorsTotal = new client.Counter({
   name: "gateway_limiter_errors_total",
-  help: "Rate-limit checks that failed and fell through unenforced, by failure reason",
-  labelNames: ["algorithm", "reason"] as const,
+  help: "Rate-limit checks that failed (then served unenforced or rejected, per the route's failMode), by failure reason",
+  labelNames: ["algorithm", "reason", "route"] as const,
   registers: [registry],
 });
 
 export const upstreamErrorsTotal = new client.Counter({
   name: "gateway_upstream_errors_total",
   help: "Requests that passed the rate limit but failed while being proxied upstream",
-  labelNames: ["algorithm", "code"] as const,
+  labelNames: ["algorithm", "code", "route"] as const,
   registers: [registry],
 });

@@ -9,10 +9,11 @@
     "build": "tsc && node -e \"require('node:fs').cpSync('src/scripts','dist/scripts',{recursive:true})\"",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
-    "test": "node --import tsx --test test/limiters.test.ts test/middleware.test.ts",
+    "test": "node --import tsx --test test/limiters.test.ts test/middleware.test.ts test/config.test.ts test/gateway.test.ts",
     "test:multi-instance": "node scripts/multi-instance-test.mjs",
     "test:boundary-burst": "node scripts/boundary-burst-test.mjs",
-    "test:redis-outage": "node scripts/redis-outage-test.mjs"
+    "test:redis-outage": "node scripts/redis-outage-test.mjs",
+    "hash-key": "node scripts/hash-key.mjs"
   },
   "keywords": [],
   "author": "",

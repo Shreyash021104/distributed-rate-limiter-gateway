@@ -1,0 +1,48 @@
+{
+  "_comment": "Route policy for the gateway. Point GATEWAY_CONFIG at a copy of this file. Longest path prefix wins. API keys are stored as SHA-256 only: generate with `npm run hash-key -- <key>`. The two keys below are the public demo keys 'demo-pro' and 'demo-partner'; replace them before exposing the gateway to anything real.",
+  "defaults": {
+    "algorithm": "sliding-window",
+    "limit": 20,
+    "windowSeconds": 10,
+    "failMode": "open"
+  },
+  "routes": [
+    { "id": "tb", "path": "/api/tb", "algorithm": "token-bucket" },
+    { "id": "sw", "path": "/api/sw", "algorithm": "sliding-window" },
+    { "id": "fw", "path": "/api/fw", "algorithm": "fixed-window" },
+    {
+      "_comment": "Expensive endpoint: small budget for anonymous and free callers, a bigger one for paying tiers.",
+      "id": "search",
+      "path": "/api/search",
+      "limit": 5,
+      "windowSeconds": 60,
+      "tiers": {
+        "pro": { "limit": 100 },
+        "partner": { "limit": 1000 }
+      }
+    },
+    {
+      "_comment": "Login: keyed per client, and rejects (503) instead of running unmetered if Redis is down, so a limiter outage is not an open door for credential stuffing.",
+      "id": "login",
+      "path": "/auth/login",
+      "algorithm": "fixed-window",
+      "limit": 5,
+      "windowSeconds": 60,
+      "failMode": "closed"
+    },
+    {
+      "_comment": "Partner API: only listed keys get in; everyone else gets 401 without touching Redis.",
+      "id": "partner",
+      "path": "/partner",
+      "algorithm": "token-bucket",
+      "limit": 50,
+      "windowSeconds": 10,
+      "requireApiKey": true,
+      "stripPrefix": false
+    }
+  ],
+  "apiKeys": [
+    { "name": "demo pro customer", "sha256": "de4562274bd40421c1e8c1a589f4ec9f96c4c6e529fa843be4ef0d99d9256b7e", "tier": "pro" },
+    { "name": "demo partner", "sha256": "0fb37a98525f4d9706d8bae16cc491ee70727e26131e6cd1de823eeab084ae16", "tier": "partner" }
+  ]
+}
