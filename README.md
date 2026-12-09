@@ -23,6 +23,73 @@ Send it 21+ times in a row and watch it start returning `429` after the 20th:
 for i in {1..25}; do curl -s -o /dev/null -w "%{http_code} " http://localhost:8080/api/fw/hello -H "X-API-Key: demo"; done
 ```
 
+## Put it in front of your own API
+
+Routes, limits and tiers live in one JSON file. Point `GATEWAY_CONFIG` at it
+(`docker compose up` already uses [`gateway.config.example.json`](gateway.config.example.json)):
+
+```json
+{
+  "defaults": { "upstream": "http://my-api:3000", "algorithm": "sliding-window", "limit": 20, "windowSeconds": 10 },
+  "routes": [
+    { "path": "/api/search", "limit": 5, "windowSeconds": 60, "tiers": { "pro": { "limit": 100 } } },
+    { "path": "/auth/login", "algorithm": "fixed-window", "limit": 5, "windowSeconds": 60, "failMode": "closed" },
+    { "path": "/partner", "requireApiKey": true, "stripPrefix": false },
+    { "path": "/api" }
+  ],
+  "apiKeys": [
+    { "name": "acme corp", "sha256": "<output of: npm run hash-key -- acme-secret-key>", "tier": "pro" }
+  ]
+}
+```
+
+What each route can set:
+
+| Field | Default | What it does |
+|---|---|---|
+| `path` | required | Literal prefix. Longest prefix wins, whatever the order in the file. |
+| `upstream` | `UPSTREAM_URL` | Where matching requests are proxied. Each route can point at a different backend. |
+| `algorithm` | `sliding-window` | `token-bucket`, `sliding-window` or `fixed-window`. |
+| `limit`, `windowSeconds` | `RATE_LIMIT`, `RATE_WINDOW_SECONDS` | The budget. Every route has its own, so a burst on search never spends the orders budget. |
+| `tiers` | none | Bigger (or smaller) budgets per API-key tier, e.g. `{"pro": {"limit": 100}}`. |
+| `failMode` | `open` | What happens if Redis is down: `open` serves unmetered (counted), `closed` returns `503` with `Retry-After: 1`. |
+| `requireApiKey` | `false` | Only keys listed in `apiKeys` get in; anything else gets `401` without touching Redis. |
+| `stripPrefix` | `true` | `false` forwards `/partner/v1/x` as-is instead of `/v1/x`. |
+
+API keys are stored as SHA-256 only (`npm run hash-key -- <key>`, or pipe it on
+stdin to keep it out of shell history). A config with a plaintext key, an
+unknown field, a tier no key belongs to, or a path under `/health`, `/ready` or
+`/metrics` refuses to boot and lists every problem with the route and field.
+
+A real session against the example config (recorded from this repo, Redis up, then down):
+
+```
+$ for i in $(seq 7); do curl -s -o /dev/null -w "%{http_code} " localhost:8090/api/search/q -H "X-API-Key: free-user"; done
+200 200 200 200 200 429 429
+$ for i in $(seq 7); do curl -s -o /dev/null -w "%{http_code} " localhost:8090/api/search/q -H "X-API-Key: demo-pro"; done
+200 200 200 200 200 200 200
+$ curl -si localhost:8090/api/search/q -H "X-API-Key: demo-pro" | grep -i ratelimit
+RateLimit-Limit: 100
+RateLimit-Remaining: 92
+RateLimit-Reset: 60
+X-RateLimit-Tier: pro
+$ curl -s -w " %{http_code}\n" localhost:8090/partner/v1/orders
+{"error":"Unauthorized","message":"This route requires an X-API-Key header"} 401
+
+# Redis unreachable:
+$ curl -s -w " %{http_code} %{time_total}s\n" localhost:8091/auth/login
+{"error":"Service Unavailable","message":"Rate limiting is temporarily unavailable and this route is configured to fail closed"} 503 0.007110s
+$ curl -s -o /dev/null -w "%{http_code} %{time_total}s\n" localhost:8091/api/sw/hello
+200 0.009722s
+```
+
+`demo-pro` and `demo-partner` are public demo keys baked into the example file.
+Replace them before the gateway faces anything real.
+
+Metrics carry `route` and `tier` labels (bounded by your config, never by what
+clients send), so `sum by (route, outcome) (rate(gateway_requests_total[1m]))`
+shows which endpoint is rejecting whom.
+
 ## The problem
 
 Every rate limiter tutorial shows you a single in-memory counter: a request comes in,
@@ -252,7 +319,7 @@ keep-alive socket doesn't delay exit on Node 22. Left alone rather than "fixed."
 
 ## Verifying it yourself
 
-Nineteen unit tests cover the limiters directly — each algorithm's boundaries, and an atomicity
+Forty-five tests run on every push. The limiter tests cover each algorithm's boundaries, plus an atomicity
 test that fires 50 simultaneous checks at one key and asserts exactly `limit` get
 through (a read-decide-write implementation passes every sequential test and fails that
 one). They run against a real Redis rather than a mock, because the logic under test
@@ -260,7 +327,7 @@ lives inside Lua that Redis executes — a fake client would only be asserting a
 reimplementation of the thing being tested.
 
 ```bash
-npm test                       # limiters + the HTTP header/fail-open contract
+npm test                       # limiters, HTTP contract, route config, tiers, fail modes
 ```
 
 Then three scripts exercise the actual running gateway, each spinning up its own
@@ -327,14 +394,9 @@ maximum even when it was a millisecond from a free slot.
 
 ## What I'd change at 10x scale
 
-- **No per-endpoint or per-tier limits.** Every API key gets the same limit today
-  (`RATE_LIMIT`/`RATE_WINDOW_SECONDS`, global). A real gateway needs per-route limits
-  (a search endpoint and a health check shouldn't share a budget) and per-plan limits
-  (free tier vs. paid tier) — both are a config/lookup layer on top of the same
-  atomic-script foundation, not a rework of it.
-- **Fail-open is a global policy today; it should be a per-route choice** (see
-  decision #3) — auth endpoints and payment endpoints likely want fail-closed even
-  though the general API doesn't.
+- **Config is read at boot.** Changing a limit or adding a key means a rolling
+  restart. Hot reload (SIGHUP or a watched file) is the next step, and so is
+  loading keys from a store instead of a file once there are thousands of them.
 - **No distributed tracing.** Prometheus metrics show *that* the gateway is
   rejecting a spike, not which upstream call chain triggered it. Wiring in
   OpenTelemetry (same pattern as the event-driven order system project) would close
