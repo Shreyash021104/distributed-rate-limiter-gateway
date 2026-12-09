@@ -2,8 +2,10 @@
 
 ## `main` is protected
 
-Every change goes through a pull request — CI must pass and a review is required
-before anything merges, including from the maintainer's own tooling. See the main
+Every change goes through a pull request and CI (`build-and-test`) must pass
+before anything merges, including from the maintainer's own tooling. Approving
+reviews are not required (a maintainer decision recorded in COMPANY.md on
+2026-12-09), but reviews are welcome. See the main
 `realtime-collab-doc-editor` project's CONTRIBUTING.md for the full fork → branch →
 PR workflow if you're new to this; the mechanics are identical here.
 
@@ -20,6 +22,12 @@ PR workflow if you're new to this; the mechanics are identical here.
 3. **If you're touching a rate-limiting algorithm**, the change needs to stay
    atomic — the whole check-and-update sequence has to happen inside the Lua script,
    not split across multiple Redis calls from the Node side.
+
+4. **If you're touching route config** (`src/config.ts`), keep validation
+   strict: a new field needs a type check, a default, and a test in
+   `test/config.test.ts` showing a bad value is rejected with a clear message.
+
+Security issues: see [SECURITY.md](SECURITY.md), not public issues.
 
 ## License
 
