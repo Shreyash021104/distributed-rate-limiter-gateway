@@ -116,6 +116,10 @@ const parsed = {
   // before forcing exit.
   shutdownGraceMs: num("SHUTDOWN_GRACE_MS", 10_000, { min: 0 }),
 
+  // Path to a JSON route-policy file (see gateway.config.example.json).
+  // Unset: the three built-in demo routes.
+  gatewayConfig: process.env.GATEWAY_CONFIG || "",
+
   instanceId: required("INSTANCE_ID", `instance-${process.pid}`),
 };
 

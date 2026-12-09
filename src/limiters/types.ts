@@ -15,8 +15,10 @@ export interface LimitResult {
   resetMs: number;
 }
 
+export type Algorithm = "token-bucket" | "sliding-window" | "fixed-window";
+
 export interface Limiter {
-  readonly algorithm: "token-bucket" | "sliding-window" | "fixed-window";
+  readonly algorithm: Algorithm;
   readonly limit: number;
   check(key: string): Promise<LimitResult>;
 }

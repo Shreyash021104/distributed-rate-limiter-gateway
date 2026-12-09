@@ -52,6 +52,12 @@ services:
       # number of proxy hops or IP-keyed limits bucket every anonymous caller
       # together — see the note in src/env.ts.
       TRUST_PROXY: 0
+      # Route policy (per-route limits, API-key tiers, fail-closed login).
+      # The example keeps /api/tb, /api/sw and /api/fw at 20 per 10s, so the
+      # quick start behaves exactly as before; edit it or mount your own.
+      GATEWAY_CONFIG: /app/gateway.config.json
+    volumes:
+      - ./gateway.config.example.json:/app/gateway.config.json:ro
     ports:
       - "8080:8080"
 
@@ -66,6 +72,7 @@ services:
       INSTANCE_ID: gateway-b
       READINESS_DRAIN_MS: 3000
       TRUST_PROXY: 0
+      GATEWAY_CONFIG: /app/gateway.config.json
     ports:
       - "8081:8080"
 
