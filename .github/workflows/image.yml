@@ -1,0 +1,57 @@
+name: Container image
+
+# Pull requests: build the image to prove the Dockerfile still works. Nothing
+# is pushed and the token stays read-only.
+# Published GitHub release (or a manual run): build and push to GitHub
+# Container Registry as ghcr.io/<owner>/distributed-rate-limiter-gateway with
+# the release tag and `latest`. Uses the workflow's own GITHUB_TOKEN, so no
+# secret has to be created.
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ["Dockerfile", "package.json", "package-lock.json", "src/**", ".github/workflows/image.yml"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image (no push)
+        run: docker build -t gateway:ci .
+      - name: Smoke test the image
+        run: |
+          docker run -d --name gw -p 8080:8080 -e REDIS_URL=redis://127.0.0.1:1 gateway:ci
+          for i in $(seq 1 20); do curl -sf http://localhost:8080/health && exit 0; sleep 1; done
+          docker logs gw; exit 1
+
+  publish:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          TAG="${REF_NAME#v}"
+          docker build \
+            --label org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
+            --label org.opencontainers.image.licenses=MIT \
+            --label org.opencontainers.image.version="${TAG}" \
+            -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" .
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:latest"
