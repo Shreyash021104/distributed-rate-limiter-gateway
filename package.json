@@ -1,6 +1,6 @@
 {
   "name": "02-rate-limiter-gateway",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Distributed rate limiter and API gateway: three algorithms enforced atomically across multiple instances via Redis Lua scripts.",
   "main": "dist/index.js",
   "scripts": {
@@ -9,10 +9,11 @@
     "build": "tsc && node -e \"require('node:fs').cpSync('src/scripts','dist/scripts',{recursive:true})\"",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
-    "test": "node --import tsx --test test/limiters.test.ts test/middleware.test.ts test/config.test.ts test/gateway.test.ts",
+    "test": "node --import tsx --test test/limiters.test.ts test/middleware.test.ts test/config.test.ts test/gateway.test.ts test/reload.test.ts",
     "test:multi-instance": "node scripts/multi-instance-test.mjs",
     "test:boundary-burst": "node scripts/boundary-burst-test.mjs",
     "test:redis-outage": "node scripts/redis-outage-test.mjs",
+    "test:hot-reload": "node scripts/hot-reload-test.mjs",
     "hash-key": "node scripts/hash-key.mjs"
   },
   "keywords": [],

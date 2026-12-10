@@ -2,6 +2,7 @@ import http from "node:http";
 import { env } from "./env.js";
 import { demoConfig, loadConfigFile } from "./config.js";
 import { createGateway, describeRoutes } from "./gateway.js";
+import { createConfigReloader } from "./configReload.js";
 import { redis, isRedisReady, closeRedis } from "./redis.js";
 
 // Set as soon as a shutdown signal arrives so /ready can report it before
@@ -25,12 +26,40 @@ const app = createGateway({
   isShuttingDown: () => shuttingDown,
 });
 
+for (const warning of config.warnings) console.warn(`[config] warning: ${warning}`);
+
+// Live reload: `kill -HUP <pid>` (or `docker compose kill -s SIGHUP gateway-a`)
+// re-reads GATEWAY_CONFIG and swaps the policy in without dropping a single
+// in-flight request. With GATEWAY_CONFIG_WATCH=true the file is also polled.
+// Only meaningful with a config file; the built-in demo routes have nothing
+// to re-read.
+const reloader = env.gatewayConfig
+  ? createConfigReloader({
+      path: env.gatewayConfig,
+      defaults,
+      current: () => app.currentConfig().config,
+      apply: (next) => app.applyConfig(next),
+    })
+  : undefined;
+if (reloader) {
+  process.on("SIGHUP", () => reloader.reload("signal"));
+  if (env.gatewayConfigWatch) reloader.watch(env.gatewayConfigWatchIntervalMs);
+} else {
+  process.on("SIGHUP", () =>
+    console.log("[config] SIGHUP ignored: no GATEWAY_CONFIG file to reload (serving built-in demo routes)")
+  );
+}
+
 const server = http.createServer(app);
 server.listen(env.port, () => {
   console.log(
     `Gateway [${env.instanceId}] listening on http://localhost:${env.port}\n` +
-      `Routes from ${config.source}:\n${describeRoutes(config).join("\n")}` +
-      (config.apiKeys.length ? `\nAPI keys loaded: ${config.apiKeys.length}` : "")
+      `Routes from ${config.source} (version ${app.currentConfig().version}):\n${describeRoutes(config).join("\n")}` +
+      (config.apiKeys.length ? `\nAPI keys loaded: ${config.apiKeys.length}` : "") +
+      (reloader
+        ? `\nLive reload: send SIGHUP to pid ${process.pid}` +
+          (env.gatewayConfigWatch ? `, or edit the file (polled every ${env.gatewayConfigWatchIntervalMs}ms)` : "")
+        : "")
   );
 });
 
@@ -41,6 +70,7 @@ server.listen(env.port, () => {
 function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
+  reloader?.stop();
   console.log(`[${env.instanceId}] ${signal} received, draining in-flight requests…`);
 
   const closeAndExit = () => {

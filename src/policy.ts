@@ -69,6 +69,7 @@ export function buildRoutePolicy(route: RouteConfig, keys: ApiKeyIndex, client?:
     routeId: route.id,
     algorithm: route.algorithm,
     failMode: route.failMode,
+    mode: route.mode,
     requireApiKey: route.requireApiKey,
     resolve(apiKey) {
       const tier = keys.tierFor(apiKey);

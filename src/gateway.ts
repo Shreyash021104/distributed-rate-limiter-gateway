@@ -1,9 +1,11 @@
 import express from "express";
-import type { Express, Request, Response } from "express";
+import type { Express, Request, Response, Router } from "express";
 import { createProxyMiddleware } from "http-proxy-middleware";
 import type { Redis } from "ioredis";
-import type { GatewayConfig, RouteConfig } from "./config.js";
-import { registry, upstreamErrorsTotal } from "./metrics.js";
+import { configVersion, type GatewayConfig, type RouteConfig } from "./config.js";
+
+export { configVersion } from "./config.js";
+import { configInfo, registry, upstreamErrorsTotal } from "./metrics.js";
 import { rateLimitMiddleware } from "./rateLimitMiddleware.js";
 import { ApiKeyIndex, buildRoutePolicy } from "./policy.js";
 
@@ -21,13 +23,50 @@ export interface GatewayOptions {
   isShuttingDown: () => boolean;
 }
 
+/** The gateway app plus the handle that swaps its route policy at runtime. */
+export interface Gateway extends Express {
+  /**
+   * Replace the live route policy. Requests already inside the old policy
+   * finish on it; every request that arrives after this returns uses the new
+   * one. There is no moment where neither (or a half-built mix) is serving.
+   */
+  applyConfig(config: GatewayConfig): void;
+  /** The config currently being enforced, and its short content hash. */
+  currentConfig(): { config: GatewayConfig; version: string; loadedAt: Date };
+}
+
+
 /**
  * Builds the gateway as an Express app without listening on anything, so
  * tests can drive the real routing, limiting and proxying in-process.
  */
-export function createGateway(options: GatewayOptions): Express {
-  const { config, instanceId } = options;
-  const app = express();
+export function createGateway(options: GatewayOptions): Gateway {
+  const { instanceId } = options;
+  const app = express() as Gateway;
+
+  // The route table lives in its own Router, held in one variable, so a
+  // reload is a single reference swap. A request that has already entered
+  // the old Router keeps running inside it (its limiters, its proxy) until
+  // it finishes; nothing about it is mutated underneath it. That is what
+  // makes a reload safe to do under load without draining anything.
+  let live = {
+    config: options.config,
+    router: buildRouter(options.config, options),
+    version: configVersion(options.config),
+    loadedAt: new Date(),
+  };
+  configInfo.reset();
+  configInfo.set({ version: live.version }, 1);
+
+  app.applyConfig = (config: GatewayConfig) => {
+    // Built completely before it is published: if anything here throws, the
+    // old policy is untouched and still serving.
+    const router = buildRouter(config, options);
+    live = { config, router, version: configVersion(config), loadedAt: new Date() };
+    configInfo.reset();
+    configInfo.set({ version: live.version }, 1);
+  };
+  app.currentConfig = () => ({ config: live.config, version: live.version, loadedAt: live.loadedAt });
 
   // Decides what req.ip resolves to, which decides how anonymous traffic is
   // bucketed. See the note in env.ts — this is a correctness setting for the
@@ -39,7 +78,13 @@ export function createGateway(options: GatewayOptions): Express {
   // check, the orchestrator would restart all of them, and an outage in a
   // dependency the gateway is explicitly designed to survive would turn into
   // an outage of the gateway itself.
-  app.get("/health", (_req, res) => res.json({ ok: true, instance: instanceId }));
+  app.get("/health", (_req, res) =>
+    res.json({
+      ok: true,
+      instance: instanceId,
+      config: { version: live.version, loadedAt: live.loadedAt.toISOString(), routes: live.config.routes.length },
+    })
+  );
 
   // Readiness: can this process actually enforce limits? Separate answer, and
   // the one you want when deciding whether to route traffic here in a
@@ -67,6 +112,19 @@ export function createGateway(options: GatewayOptions): Express {
     res.send(await registry.metrics());
   });
 
+  // Read `live` per request, not once: this is the line that makes a reload
+  // visible to the next request.
+  app.use((req, res, next) => live.router(req, res, next));
+
+  return app;
+}
+
+/**
+ * One complete route table: rate limiter and proxy per route, plus the JSON
+ * 404. Limiters are built here, once per config, never per request.
+ */
+function buildRouter(config: GatewayConfig, options: GatewayOptions): Router {
+  const router = express.Router();
   const keys = new ApiKeyIndex(config.apiKeys);
 
   // Longest prefix first, so "/api/search" wins over "/api" no matter what
@@ -74,7 +132,7 @@ export function createGateway(options: GatewayOptions): Express {
   // segment boundaries, so "/api" never captures "/apis".
   const ordered = [...config.routes].sort((a, b) => b.path.length - a.path.length);
   for (const route of ordered) {
-    app.use(
+    router.use(
       route.path,
       rateLimitMiddleware(buildRoutePolicy(route, keys, options.redis)),
       proxyFor(route, options.upstreamTimeoutMs)
@@ -83,11 +141,10 @@ export function createGateway(options: GatewayOptions): Express {
 
   // Anything no route matched. A JSON 404 rather than Express's HTML page,
   // because every caller of a gateway is a program.
-  app.use((req, res) => {
+  router.use((req, res) => {
     res.status(404).json({ error: "Not Found", message: `No route configured for ${req.path}` });
   });
-
-  return app;
+  return router;
 }
 
 function proxyFor(route: RouteConfig, upstreamTimeoutMs: number) {
@@ -153,6 +210,7 @@ export function describeRoutes(config: GatewayConfig): string[] {
       .join(", ");
     return (
       `  ${r.path} -> ${r.upstream}  [${r.algorithm} ${r.limit}/${r.windowSeconds}s, fail ${r.failMode}` +
+      `${r.mode === "shadow" ? ", SHADOW (measuring only, never rejects)" : ""}` +
       `${r.requireApiKey ? ", key required" : ""}${tiers ? `, tiers: ${tiers}` : ""}]`
     );
   });

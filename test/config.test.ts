@@ -59,7 +59,9 @@ describe("config defaults", () => {
   it("accepts the shipped example config", () => {
     const file = path.join(import.meta.dirname, "..", "gateway.config.example.json");
     const config = loadConfigFile(file, defaults);
-    assert.equal(config.routes.length, 6);
+    assert.equal(config.routes.length, 7);
+    assert.equal(config.routes.find((r) => r.id === "export")?.mode, "shadow");
+    assert.deepEqual(config.warnings, [], "the example config should boot without warnings");
     const search = config.routes.find((r) => r.id === "search");
     assert.deepEqual(search?.tiers.pro, { limit: 100, windowSeconds: 60 });
     assert.equal(config.routes.find((r) => r.id === "login")?.failMode, "closed");
@@ -130,5 +132,81 @@ describe("API key index", () => {
     assert.equal(index.tierFor(hashApiKey("sk_acme")), undefined, "the stored hash is not itself a valid key");
     assert.equal(index.tierFor("sk_other"), undefined);
     assert.equal(index.tierFor(undefined), undefined);
+  });
+});
+
+describe("shadow mode config", () => {
+  it("defaults every route to enforce", () => {
+    const config = parseConfig({ routes: [{ path: "/api" }] }, defaults);
+    assert.equal(config.routes[0].mode, "enforce");
+  });
+
+  it("accepts mode per route and as a file default", () => {
+    const config = parseConfig(
+      { defaults: { mode: "shadow" }, routes: [{ path: "/a" }, { path: "/b", mode: "enforce" }] },
+      defaults
+    );
+    assert.deepEqual(
+      config.routes.map((r) => r.mode),
+      ["shadow", "enforce"]
+    );
+  });
+
+  it("rejects an unknown mode, naming the route", () => {
+    assert.match(problemsOf({ routes: [{ path: "/a", mode: "dry-run" }] }), /routes\[0\]\.mode must be one of enforce, shadow/);
+  });
+
+  it("warns (not fails) when failMode closed is set on a shadow route, since it cannot apply", () => {
+    const config = parseConfig({ routes: [{ id: "login", path: "/login", mode: "shadow", failMode: "closed" }] }, defaults);
+    assert.equal(config.warnings.length, 1);
+    assert.match(config.warnings[0], /route "login": failMode "closed" has no effect while mode is "shadow"/);
+  });
+});
+
+describe("sliding-window memory warnings", () => {
+  it("warns with a measured estimate when a sliding-window limit is large", () => {
+    const config = parseConfig({ routes: [{ id: "bulk", path: "/bulk", algorithm: "sliding-window", limit: 5000 }] }, defaults);
+    assert.equal(config.warnings.length, 1);
+    // 5000 requests * 145 bytes = 725,000 bytes, about 708 KB per client.
+    assert.match(config.warnings[0], /route "bulk": sliding-window with limit 5000 can use about 708 KB/);
+    assert.match(config.warnings[0], /token-bucket/);
+  });
+
+  it("warns about a large tier limit even when the route's own limit is small", () => {
+    const config = parseConfig(
+      {
+        routes: [{ id: "s", path: "/s", algorithm: "sliding-window", limit: 10, tiers: { partner: { limit: 2000 } } }],
+        apiKeys: [{ sha256: hashApiKey("k"), tier: "partner" }],
+      },
+      defaults
+    );
+    assert.equal(config.warnings.length, 1);
+    assert.match(config.warnings[0], /tier "partner"/);
+  });
+
+  it("does not warn for token-bucket or fixed-window at any limit, or sliding-window at 1000", () => {
+    const config = parseConfig(
+      {
+        routes: [
+          { path: "/tb", algorithm: "token-bucket", limit: 100000 },
+          { path: "/fw", algorithm: "fixed-window", limit: 100000 },
+          { path: "/sw", algorithm: "sliding-window", limit: 1000 },
+        ],
+      },
+      defaults
+    );
+    assert.deepEqual(config.warnings, []);
+  });
+});
+
+describe("config version", () => {
+  it("is stable for the same policy and ignores comments and source", async () => {
+    const { configVersion } = await import("../src/config.js");
+    const a = parseConfig({ _comment: "one", routes: [{ path: "/a", limit: 5 }] }, defaults, "a.json");
+    const b = parseConfig({ _comment: "two", routes: [{ path: "/a", limit: 5 }] }, defaults, "b.json");
+    const c = parseConfig({ routes: [{ path: "/a", limit: 6 }] }, defaults);
+    assert.equal(configVersion(a), configVersion(b));
+    assert.notEqual(configVersion(a), configVersion(c));
+    assert.match(configVersion(a), /^[0-9a-f]{12}$/);
   });
 });

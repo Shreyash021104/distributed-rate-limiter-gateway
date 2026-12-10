@@ -56,6 +56,13 @@ services:
       # The example keeps /api/tb, /api/sw and /api/fw at 20 per 10s, so the
       # quick start behaves exactly as before; edit it or mount your own.
       GATEWAY_CONFIG: /app/gateway.config.json
+      # Edit gateway.config.example.json and both gateways apply it within
+      # about 2 seconds, no restart. An invalid edit is refused and logged;
+      # the previous policy keeps running. Without watching, the same reload
+      # is `docker compose kill -s SIGHUP gateway-a gateway-b`. (Some editors
+      # save by writing a new file; a single-file bind mount then keeps
+      # showing the old content. Mount a directory if yours does.)
+      GATEWAY_CONFIG_WATCH: "true"
     volumes:
       - ./gateway.config.example.json:/app/gateway.config.json:ro
     ports:
@@ -73,6 +80,7 @@ services:
       READINESS_DRAIN_MS: 3000
       TRUST_PROXY: 0
       GATEWAY_CONFIG: /app/gateway.config.json
+      GATEWAY_CONFIG_WATCH: "true"
     ports:
       - "8081:8080"
 

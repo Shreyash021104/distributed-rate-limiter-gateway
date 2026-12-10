@@ -3,7 +3,7 @@
 // depends only on this, so it (and its tests) can run without the app's
 // Redis connection being opened as a side effect of an import.
 
-import type { FailMode } from "./config.js";
+import type { FailMode, RouteMode } from "./config.js";
 import type { Algorithm, Limiter } from "./limiters/types.js";
 
 /**
@@ -16,6 +16,8 @@ export interface RoutePolicy {
   readonly routeId: string;
   readonly algorithm: Algorithm;
   readonly failMode: FailMode;
+  /** "shadow": count would-be rejections but never reject. */
+  readonly mode: RouteMode;
   readonly requireApiKey: boolean;
   /**
    * The tier and limiter for a caller. `apiKey` is the raw header value or
@@ -33,6 +35,7 @@ export function policyFromLimiter(limiter: Limiter): RoutePolicy {
     routeId: "",
     algorithm: limiter.algorithm,
     failMode: "open",
+    mode: "enforce",
     requireApiKey: false,
     resolve: () => ({ tier: DEFAULT_TIER, limiter, known: false }),
   };

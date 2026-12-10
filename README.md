@@ -53,6 +53,7 @@ What each route can set:
 | `limit`, `windowSeconds` | `RATE_LIMIT`, `RATE_WINDOW_SECONDS` | The budget. Every route has its own, so a burst on search never spends the orders budget. |
 | `tiers` | none | Bigger (or smaller) budgets per API-key tier, e.g. `{"pro": {"limit": 100}}`. |
 | `failMode` | `open` | What happens if Redis is down: `open` serves unmetered (counted), `closed` returns `503` with `Retry-After: 1`. |
+| `mode` | `enforce` | `shadow` checks and counts the limit but never rejects. See [below](#change-limits-live-and-try-them-in-shadow-first). |
 | `requireApiKey` | `false` | Only keys listed in `apiKeys` get in; anything else gets `401` without touching Redis. |
 | `stripPrefix` | `true` | `false` forwards `/partner/v1/x` as-is instead of `/v1/x`. |
 
@@ -89,6 +90,68 @@ Replace them before the gateway faces anything real.
 Metrics carry `route` and `tier` labels (bounded by your config, never by what
 clients send), so `sum by (route, outcome) (rate(gateway_requests_total[1m]))`
 shows which endpoint is rejecting whom.
+
+## Change limits live, and try them in shadow first
+
+Two things make a rate limit scary to change on a real API: a restart of every
+replica, and not knowing who the new limit will hit until they are already
+getting `429`s. Both are handled:
+
+- **Live reload.** Send `SIGHUP` (`kill -HUP <pid>`, or
+  `docker compose kill -s SIGHUP gateway-a gateway-b`), or set
+  `GATEWAY_CONFIG_WATCH=true` and just save the file (`docker compose up` has it
+  on). The file is validated with the same rules as at boot. A valid file is
+  swapped in for the next request; requests already in flight finish on the old
+  one. An invalid file is refused, every problem is logged, and the previous
+  policy keeps running. Counters live in Redis and are keyed by route, tier and
+  client, so a reload never hands anyone a fresh budget.
+- **Shadow mode.** `"mode": "shadow"` on a route runs the real limiter against
+  the real counters but always lets the request through, with no `429` and no
+  `RateLimit-*` headers. Every request it would have rejected is counted as
+  `outcome="shadow_rejected"`. When that number looks right, change the route to
+  `"enforce"` and reload. It costs exactly what enforcing costs (one Redis
+  call per request). Same idea as `shadowMode` in Envoy Gateway and `dryRun`
+  in NGINX Gateway Fabric.
+
+A real session against the example config, gateway running with
+`GATEWAY_CONFIG_WATCH=true`, nothing restarted at any point:
+
+```
+$ for i in $(seq 5); do curl -s -o /dev/null -w "%{http_code} " localhost:8090/api/export/csv -H "X-API-Key: reporter"; done
+200 200 200 200 200
+$ curl -s localhost:8090/metrics | grep 'gateway_requests_total.*shadow_rejected'
+gateway_requests_total{algorithm="token-bucket",outcome="shadow_rejected",route="export",tier="default"} 2
+$ curl -s localhost:8090/health
+{"ok":true,"instance":"demo","config":{"version":"9f19468bf6e0","loadedAt":"2026-12-10T04:47:40.074Z","routes":7}}
+
+# edit the file: "mode": "shadow" -> "mode": "enforce"
+$ for i in $(seq 3); do curl -s -o /dev/null -w "%{http_code} " localhost:8090/api/export/csv -H "X-API-Key: reporter"; done
+429 429 429
+
+# a typo in the next edit: "limit": "lots"
+$ curl -s localhost:8090/health
+{"ok":true,"instance":"demo","config":{"version":"aa25c5a97f66","loadedAt":"2026-12-10T04:47:50.044Z","routes":7}}
+```
+
+And what the gateway logged:
+
+```
+[config] reload (watch) applied: 9f19468bf6e0 -> aa25c5a97f66
+  ~ route export: /api/export token-bucket 3/60s fail-open shadow -> http://localhost:9000  =>  /api/export token-bucket 3/60s fail-open enforce -> http://localhost:9000
+[config] reload (watch) rejected, still enforcing aa25c5a97f66:
+Invalid gateway config (gateway.config.json):
+  - routes[5].limit must be a positive integer, got "lots"
+```
+
+The `version` in `/health` (also exported as `gateway_config_info{version}`) is
+a hash of the enforced policy, so checking every replica picked up a change is
+one query. `gateway_config_reloads_total{result="rejected"}` is the one to alert
+on: it means the file on disk is not what the gateway is enforcing.
+
+At boot and on every reload the gateway also warns about sliding-window limits
+above 1,000, with the measured cost: about 145 bytes of Redis per request in
+the window, per client (a limit of 5,000 is about 708 KB per active client),
+against a flat 152 bytes for a token bucket.
 
 ## The problem
 
@@ -319,7 +382,7 @@ keep-alive socket doesn't delay exit on Node 22. Left alone rather than "fixed."
 
 ## Verifying it yourself
 
-Forty-five tests run on every push. The limiter tests cover each algorithm's boundaries, plus an atomicity
+Sixty-eight tests run on every push. The limiter tests cover each algorithm's boundaries, plus an atomicity
 test that fires 50 simultaneous checks at one key and asserts exactly `limit` get
 through (a read-decide-write implementation passes every sequential test and fails that
 one). They run against a real Redis rather than a mock, because the logic under test
@@ -327,10 +390,10 @@ lives inside Lua that Redis executes — a fake client would only be asserting a
 reimplementation of the thing being tested.
 
 ```bash
-npm test                       # limiters, HTTP contract, route config, tiers, fail modes
+npm test                       # limiters, HTTP contract, route config, tiers, fail modes, live reload, shadow mode
 ```
 
-Then three scripts exercise the actual running gateway, each spinning up its own
+Then four scripts exercise the actual running gateway, each spinning up its own
 throwaway gateway/upstream processes on dedicated ports so a run can't collide with
 anything else you have going:
 
@@ -338,6 +401,7 @@ anything else you have going:
 npm run test:multi-instance    # two gateway instances, one Redis: proves the shared limit holds
 npm run test:boundary-burst    # measures fixed window's boundary burst vs sliding window's lack of one
 npm run test:redis-outage      # kills Redis: proves fail-open is fast, counted, and visible in /ready
+npm run test:hot-reload        # SIGHUPs a real gateway 3 times under load: 0 failed requests, broken config refused
 ```
 
 And the k6 load test, which needs a gateway actually running first:
@@ -394,9 +458,9 @@ maximum even when it was a millisecond from a free slot.
 
 ## What I'd change at 10x scale
 
-- **Config is read at boot.** Changing a limit or adding a key means a rolling
-  restart. Hot reload (SIGHUP or a watched file) is the next step, and so is
-  loading keys from a store instead of a file once there are thousands of them.
+- **Keys live in a file.** Reload makes changing them cheap, but past a few
+  thousand customers keys belong in a store (Redis or a database) with the
+  file kept for routes.
 - **No distributed tracing.** Prometheus metrics show *that* the gateway is
   rejecting a spike, not which upstream call chain triggered it. Wiring in
   OpenTelemetry (same pattern as the event-driven order system project) would close

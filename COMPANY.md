@@ -10,7 +10,8 @@ the leadership team; decisions only Shreyash can make are marked as his.
 
 **One line:** a small, self-hostable API gateway that enforces rate limits
 correctly across any number of gateway instances, with per-route budgets,
-API-key tiers and a fail-open or fail-closed choice per route, from one JSON file.
+API-key tiers and a fail-open or fail-closed choice per route, from one JSON
+file you can change live and try in shadow mode first.
 
 **Problem.** In-process rate limiters (the default in most frameworks) give
 each instance its own counter, so 3 replicas means 3x the limit. Fixing that
@@ -29,6 +30,7 @@ and per-customer limits without running a full API management platform.
 | Kong Gateway rate-limiting plugin | Full gateway; plugin applied per service or route, counters `local`, `cluster` or `redis` [1] | Kong is a platform (database, admin API, plugins). This is one Node process and one JSON file, and it proves the multi-instance behaviour with tests in CI. |
 | envoyproxy/ratelimit (Lyft) | Go service Envoy calls over gRPC; YAML "descriptors" per domain; Apache-2.0 [2] | Needs Envoy in front. Fail-open/closed is decided by the Envoy filter's failure mode, not the service. Here each route states it in the same file as its limit. |
 | express-rate-limit | Express middleware; "built-in memory store", a custom store needed "to share hit counts across multiple nodes"; MIT [3] | A library inside your app, not a gateway in front of it. Memory store by default, so the multi-instance bug is the default. |
+| Envoy Gateway / NGINX Gateway Fabric | Kubernetes gateways; both offer a measure-only mode: Envoy Gateway `shadowMode` ("the outcome is never enforced") [8], NGINX Gateway Fabric `dryRun` ("rate limit is not applied, but the number of excessive requests is accounted as usual") [9] | Kubernetes-only control planes. This has the same shadow mode on one Node process, plus live reload by SIGHUP or file watch, without Kubernetes. |
 | Zuplo / Unkey (hosted) | Hosted API management with dynamic per-customer limits ("premium customers get higher throughput, free-tier users get a lower ceiling") [4] | Hosted and paid at scale. This is self-hosted, MIT, and the only cost is your Redis. |
 
 ## Business model
@@ -45,34 +47,36 @@ hosted version is not on the roadmap.
 - So 10,000 active clients on a token bucket is about 1.5 MB; the same clients on a sliding window with limit 1000 is about 1.45 GB. Prefer token bucket for high tier limits.
 - Upstash Redis free tier: 250 MB data, 500K commands per month; pay as you go $0.20 per 100K commands [5]. That is about $2 per million rate-limited requests.
 
-## Leadership status (after 2026-12-09 18:15 meeting)
+## Leadership status (after 2026-12-10 10:10 meeting)
 
 | Seat | Status | Top risk now |
 |---|---|---|
-| CEO | Gateway can now front a real API via config. | No release to pin yet. |
-| CPO | Per-route limits, tiers, required keys shipped. | Config changes need a restart (no hot reload). |
-| CTO | 45 tests (was 21), app factory with in-process e2e tests. | Sliding-window memory grows with limit; no guard. |
-| CISO | 0 known vulnerabilities, SECURITY.md, Dependabot, CI read-only token. | Private vulnerability reporting is off (Shreyash). |
-| COO | CI green, compose uses example config. | No semver release, CHANGELOG or image publishing. |
-| CMO | README has a real recorded session of the new feature. | No topics, 0 stars, no launch drafts. |
-| CFO | Real memory and command costs recorded above. | Users are not warned in-product about sliding-window memory. |
-| GC | MIT; all deps MIT/Apache-2.0/ISC/BSD. Keys stored hashed only. | Demo keys are public; must be replaced by operators (documented). |
+| CEO | Limits change live and can be trialled in shadow mode. | Still no published release or users. |
+| CPO | Reload + shadow mode shipped with a recorded demo. | Clients can only be keyed by X-API-Key or IP (no JWT claim / custom header). |
+| CTO | 68 tests (was 45) plus a real-process SIGHUP test under load in CI. | Redis Cluster still unverified. |
+| CISO | 0 known vulnerabilities; invalid reloads refused and counted. | Private vulnerability reporting is off (Shreyash). |
+| COO | CHANGELOG, v1.1.0 in package.json, image workflow (build on PR, GHCR on release). | Release not published yet (Shreyash's click). 8 Dependabot PRs waiting. |
+| CMO | README section with a real shadow-to-enforce session. | No topics (API write refused here), 0 stars, no launch drafts. |
+| CFO | In-product warning for sliding-window limits above 1,000, with measured cost. | No measured numbers for a hosted deployment's monthly cost yet. |
+| GC | MIT; no new dependencies. Reload logs never print key hashes. | Demo keys are public; must be replaced by operators (documented). |
 
 ## Roadmap (prioritised)
 
-1. [ ] v1.1.0 release: CHANGELOG.md, semver tag, GitHub release notes [COO]
-2. [ ] Container image publishing workflow to GHCR, with steps for Shreyash [COO]
-3. [ ] Hot reload of the route config on SIGHUP or file change, without dropping in-flight requests [CTO]
-4. [ ] Cost-aware warning: refuse or warn at boot when a sliding-window route's limit makes per-client memory exceed a threshold [CFO/CTO]
+1. [ ] v1.1.0 release: CHANGELOG.md and version done; tag and GitHub release are Shreyash's click [COO]
+2. [x] Container image publishing workflow to GHCR, with steps for Shreyash [COO] (2026-12-10)
+3. [x] Hot reload of the route config on SIGHUP or file change, without dropping in-flight requests [CTO] (2026-12-10)
+4. [x] Cost-aware warning at boot and reload for large sliding-window limits [CFO/CTO] (2026-12-10)
 5. [ ] Per-route key source: limit by a header other than X-API-Key, or by a JWT claim [CPO]
 6. [ ] Admin endpoint (off by default, auth required) showing effective routes and each key's current budget [CPO]
 7. [ ] Redis Cluster support verified with a test (scripts are single-key today) [CTO]
 8. [ ] OpenTelemetry tracing across gateway and upstream [CTO]
 9. [ ] Launch drafts in LAUNCH.md per the social post rules [CMO]
 10. [ ] Repo topics, description and homepage via the REST API [CMO]
-11. [ ] Good first issues (3-5) and issue/PR templates [COO/CMO]
+11. [ ] Good first issues (3-5) [COO/CMO] (issue/PR templates done 2026-12-10)
 12. [x] Config-driven routes: per-route limits, API-key tiers, required keys, per-route fail mode [CPO/CEO] (2026-12-09)
 13. [x] Patch critical/high dependency advisories, lockfile from npmjs.org [CISO] (2026-12-09)
+14. [x] Shadow mode per route: measure a limit on live traffic before enforcing it [CPO] (2026-12-10)
+15. [ ] Keys from a store (Redis) instead of the file, for thousands of customers [CTO/CPO]
 
 ## Launch readiness checklist
 
@@ -83,24 +87,27 @@ hosted version is not on the roadmap.
 - [ ] README as landing page: pitch, real demo, usage, comparison vs real alternatives with sources (comparison table not yet in README) [CPO/CMO]
 - [x] SECURITY.md, Dependabot, least-privilege CI token, no secrets in repo, known vulnerabilities fixed [CISO]
 - [x] Branch protection on main requiring CI status checks only (no required reviews) [CISO/COO]
-- [ ] CONTRIBUTING.md (present), CODE_OF_CONDUCT.md, issue and PR templates, 3-5 good first issues [COO/CMO]
-- [ ] Semver tagged GitHub release with CHANGELOG.md [COO]
-- [ ] Package or container publishing workflow prepared, with Shreyash's steps [COO]
+- [ ] CONTRIBUTING.md (present), CODE_OF_CONDUCT.md (missing), issue and PR templates (done), 3-5 good first issues (missing) [COO/CMO]
+- [ ] Semver tagged GitHub release with CHANGELOG.md (CHANGELOG done; release needs Shreyash) [COO]
+- [x] Package or container publishing workflow prepared, with Shreyash's steps [COO]
 - [x] Cost and business model section with real measured or sourced numbers [CFO]
-- [ ] Repo description, homepage and GitHub topics set via the REST API [CMO]
+- [ ] Repo description, homepage and GitHub topics set via the REST API (description set; topics write refused from this environment, so Shreyash sets them) [CMO]
 - [ ] LAUNCH.md drafted per the social post rules [CMO]
 
-**Launch ready: no (7 of 13).**
+**Launch ready: no (8 of 13).**
 
 ## Open decisions for Shreyash
 
+- Publish release v1.1.0: Releases > Draft a new release > new tag `v1.1.0` on main > paste the 1.1.0 section of CHANGELOG.md > Publish. This runs `.github/workflows/image.yml`, which pushes `ghcr.io/shreyash021104/distributed-rate-limiter-gateway:1.1.0` and `:latest` with the built-in GITHUB_TOKEN (no secret needed). Then, if he wants the image pullable by anyone, open the package (Profile > Packages) > Package settings > Change visibility > Public.
+- Review the 8 open Dependabot PRs (#8 to #15). All checks are green; express 5.3, ioredis 6, http-proxy-middleware 4 and the Node 25 base image are major bumps worth reading first.
 - Enable private vulnerability reporting (repo Settings > Code security) so SECURITY.md's primary channel works.
 - Whether the live Render demo should keep tracking `main` (it now serves the config-driven gateway; with no `GATEWAY_CONFIG` set it keeps the old 3 demo routes).
-- Approve setting GitHub topics and description via the API (proposed: rate-limiting, api-gateway, redis, lua, nodejs, typescript, distributed-systems).
+- Set GitHub topics (repo page > About > gear icon): rate-limiting, api-gateway, redis, lua, nodejs, typescript, distributed-systems, rate-limiter. The API write was refused from the automated environment on 2026-12-10.
 
 ## Decision Log
 
 - **2026-12-09.** Shreyash approved running this repo without required PR approvals (approving review count 0) while keeping the required CI status check `build-and-test`. Recorded by the first meeting.
+- **2026-12-10 10:10.** Shipped live config reload (SIGHUP or file watch, invalid files refused, in-flight requests unaffected) and per-route shadow mode, with sliding-window memory warnings, CHANGELOG, v1.1.0 and a GHCR image workflow bundled. CTO's reload design won; CPO's shadow mode folded in; publishing the release left to Shreyash. [Minutes](meetings/2026-12-10-1010.md).
 - **2026-12-09 18:15.** First meeting. Shipped config-driven route policies (per-route limits, API-key tiers, required keys, per-route fail-open or fail-closed) with the critical/high dependency patches bundled. COO's release and CTO's hot reload deferred to next runs. [Minutes](meetings/2026-12-09-1815.md).
 
 ## Sources
@@ -112,3 +119,6 @@ hosted version is not on the roadmap.
 5. Upstash Redis pricing: https://upstash.com/pricing/redis.md (fetched 2026-12-09)
 6. GitHub advisories fixed in this run: GHSA-jqcg-44mw-7w3h (proxy-addr), GHSA-vp89-2qrg-8fwc and GHSA-hvp5-3mrg-q5hg (http-proxy-middleware), GHSA-27r3-jxmh-p828 (body-parser), GHSA-q3jh-wrc6-jgq8 (follow-redirects)
 7. Not verified: Kong's `fault_tolerant` option text (the config reference page could not be fetched this run); it is mentioned in the minutes from prior knowledge only.
+8. Envoy Gateway `RateLimitRule.ShadowMode`: https://raw.githubusercontent.com/envoyproxy/gateway/main/api/v1alpha1/ratelimit_types.go ("the outcome is never enforced"; "Only supported for Global Rate Limits")
+9. NGINX Gateway Fabric rate limit policy: https://docs.nginx.com/nginx-gateway-fabric/traffic-management/rate-limit/ (`spec.rateLimit.dryRun`)
+10. Tyk hot reload: https://tyk.io/docs/api-reference/hot-reload/hot-reload-a-single-node.md ("reloading configurations without having to stop serving requests")
