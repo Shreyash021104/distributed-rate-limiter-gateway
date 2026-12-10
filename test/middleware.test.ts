@@ -10,6 +10,7 @@ import http from "node:http";
 import express from "express";
 import { rateLimitMiddleware } from "../src/rateLimitMiddleware.js";
 import type { Limiter, LimitResult } from "../src/limiters/types.js";
+import type { RoutePolicy } from "../src/routePolicy.js";
 
 class StubLimiter implements Limiter {
   readonly algorithm = "fixed-window" as const;
@@ -51,6 +52,17 @@ before(async () => {
   app.use("/allow", rateLimitMiddleware(allowing), (_req, res) => res.json({ ok: true }));
   app.use("/reject", rateLimitMiddleware(rejecting), (_req, res) => res.json({ ok: true }));
   app.use("/broken", rateLimitMiddleware(broken), (_req, res) => res.json({ ok: true }));
+  const shadow = (limiter: Limiter, failMode: "open" | "closed" = "open"): RoutePolicy => ({
+    routeId: "shadowroute",
+    algorithm: limiter.algorithm,
+    failMode,
+    mode: "shadow",
+    requireApiKey: false,
+    resolve: () => ({ tier: "default", limiter, known: false }),
+  });
+  app.use("/shadow-reject", rateLimitMiddleware(shadow(rejecting)), (_req, res) => res.json({ ok: true }));
+  app.use("/shadow-allow", rateLimitMiddleware(shadow(allowing)), (_req, res) => res.json({ ok: true }));
+  app.use("/shadow-broken", rateLimitMiddleware(shadow(broken, "closed")), (_req, res) => res.json({ ok: true }));
   app.get("/metrics", async (_req, res) => {
     const { registry } = await import("../src/metrics.js");
     res.setHeader("Content-Type", registry.contentType);
@@ -143,5 +155,37 @@ describe("fail open", () => {
     // The reason is classified, not lumped into a generic bucket: "Redis is
     // gone" and "Redis is up but too slow" call for different responses.
     assert.match(metrics, /gateway_limiter_errors_total\{[^}]*reason="unavailable"[^}]*\}\s+[1-9]/);
+  });
+});
+
+describe("shadow mode", () => {
+  it("lets an over-limit request through instead of sending 429", async () => {
+    const res = await fetch(`${baseUrl}/shadow-reject`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+  });
+
+  it("sends no rate limit headers, so clients are not told about a budget that is not applied", async () => {
+    for (const path of ["/shadow-reject", "/shadow-allow"]) {
+      const res = await fetch(`${baseUrl}${path}`);
+      assert.equal(res.headers.get("ratelimit-limit"), null, path);
+      assert.equal(res.headers.get("x-ratelimit-remaining"), null, path);
+      assert.equal(res.headers.get("retry-after"), null, path);
+    }
+  });
+
+  it("counts the would-be rejection as shadow_rejected on the route", async () => {
+    await fetch(`${baseUrl}/shadow-reject`);
+    const metrics = await (await fetch(`${baseUrl}/metrics`)).text();
+    assert.match(
+      metrics,
+      /gateway_requests_total\{[^}]*outcome="shadow_rejected"[^}]*route="shadowroute"[^}]*\}\s+[1-9]/
+    );
+  });
+
+  it("never fails closed, even when the route says failMode closed", async () => {
+    const res = await fetch(`${baseUrl}/shadow-broken`);
+    assert.equal(res.status, 200, "turning on shadow mode must not be able to change what a client sees");
+    assert.equal(res.headers.get("x-ratelimit-enforced"), "false");
   });
 });

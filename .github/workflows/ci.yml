@@ -64,6 +64,12 @@ jobs:
       - name: Run Redis-outage fail-open test
         run: npm run test:redis-outage
 
+      # SIGHUPs a real gateway process three times while 8 workers keep
+      # sending traffic: a valid edit applies, a broken one is refused, shadow
+      # mode never rejects, and not one request fails during a reload.
+      - name: Run live-reload test
+        run: npm run test:hot-reload
+
       - name: Start mock upstream and gateway for k6 load test
         run: |
           npm run mock-upstream &
