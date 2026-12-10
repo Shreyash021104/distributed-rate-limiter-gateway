@@ -48,6 +48,15 @@ function url(name: string, fallback: string, protocols: string[]): string {
   return raw;
 }
 
+function bool(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  problems.push(`${name}="${raw}" must be true or false`);
+  return fallback;
+}
+
 // Express's `trust proxy` setting, which decides what `req.ip` resolves to.
 // This matters more than it looks: the rate limiter falls back to keying on
 // IP when no API key is present, and behind a load balancer (Render, nginx,
@@ -119,6 +128,12 @@ const parsed = {
   // Path to a JSON route-policy file (see gateway.config.example.json).
   // Unset: the three built-in demo routes.
   gatewayConfig: process.env.GATEWAY_CONFIG || "",
+
+  // Re-read GATEWAY_CONFIG whenever it changes on disk, in addition to on
+  // SIGHUP (which always works). Off by default so production changes stay
+  // an explicit act; the docker compose quick start turns it on.
+  gatewayConfigWatch: bool("GATEWAY_CONFIG_WATCH", false),
+  gatewayConfigWatchIntervalMs: num("GATEWAY_CONFIG_WATCH_INTERVAL_MS", 2000, { min: 250 }),
 
   instanceId: required("INSTANCE_ID", `instance-${process.pid}`),
 };

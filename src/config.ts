@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { Algorithm } from "./limiters/types.js";
 
@@ -17,6 +18,16 @@ import type { Algorithm } from "./limiters/types.js";
 
 export type FailMode = "open" | "closed";
 
+/**
+ * "enforce" rejects over-limit requests with 429. "shadow" runs the exact same
+ * limiter against the exact same Redis counters but always lets the request
+ * through, counting what it would have rejected (outcome="shadow_rejected").
+ * It exists so a limit can be tried on live traffic before it can hurt a real
+ * customer: the same idea as shadowMode in Envoy Gateway and dryRun in NGINX
+ * Gateway Fabric.
+ */
+export type RouteMode = "enforce" | "shadow";
+
 export interface TierPolicy {
   limit: number;
   windowSeconds: number;
@@ -33,6 +44,8 @@ export interface RouteConfig {
   windowSeconds: number;
   /** What to do when the limiter cannot reach Redis. */
   failMode: FailMode;
+  /** Enforce the limit (429) or only measure it (shadow). */
+  mode: RouteMode;
   /** Reject requests with no API key, or with one not listed in apiKeys, with 401. */
   requireApiKey: boolean;
   /** Remove the matched prefix before proxying (true) or forward the full path (false). */
@@ -54,12 +67,28 @@ export interface GatewayConfig {
   apiKeys: ApiKeyEntry[];
   /** Where the config came from, for the startup log. */
   source: string;
+  /**
+   * Problems that are legal but probably a mistake (today: sliding-window
+   * limits whose per-client Redis memory is large). Logged at boot and on
+   * every reload; never fatal.
+   */
+  warnings: string[];
 }
 
 export class ConfigError extends Error {}
 
 const ALGORITHMS: readonly Algorithm[] = ["token-bucket", "sliding-window", "fixed-window"];
 const FAIL_MODES: readonly FailMode[] = ["open", "closed"];
+const MODES: readonly RouteMode[] = ["enforce", "shadow"];
+
+// A sliding-window log stores one sorted-set entry per request in the window,
+// so a client's memory grows with the limit. Measured with MEMORY USAGE on
+// Redis 7.0.15 (2026-12-09, see COMPANY.md): 408 B at limit 5, 7,256 B at
+// limit 100, 145,024 B at limit 1000, i.e. about 145 bytes per allowed
+// request. A token bucket is a flat 152 B whatever the limit. Above this
+// limit the difference is worth telling the operator about.
+export const SLIDING_WINDOW_WARN_LIMIT = 1000;
+const SLIDING_WINDOW_BYTES_PER_ENTRY = 145;
 // The gateway's own endpoints are mounted before any route, so a route under
 // them would never receive traffic. Better to say so at boot than to leave a
 // user wondering why /metrics/foo never reaches their backend.
@@ -90,6 +119,7 @@ export function demoConfig(defaults: ConfigDefaults): GatewayConfig {
     limit: defaults.limit,
     windowSeconds: defaults.windowSeconds,
     failMode: "open",
+    mode: "enforce",
     requireApiKey: false,
     stripPrefix: true,
     tiers: {},
@@ -98,6 +128,7 @@ export function demoConfig(defaults: ConfigDefaults): GatewayConfig {
     routes: [route("tb", "token-bucket"), route("sw", "sliding-window"), route("fw", "fixed-window")],
     apiKeys: [],
     source: "built-in demo routes (set GATEWAY_CONFIG to use your own)",
+    warnings: [],
   };
 }
 
@@ -170,6 +201,7 @@ export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "in
   const defLimit = positiveInt("defaults.limit", d.limit) ?? defaults.limit;
   const defWindow = positiveInt("defaults.windowSeconds", d.windowSeconds) ?? defaults.windowSeconds;
   const defFailMode = oneOf("defaults.failMode", d.failMode, FAIL_MODES) ?? "open";
+  const defMode = oneOf("defaults.mode", d.mode, MODES) ?? "enforce";
   const defRequire = bool("defaults.requireApiKey", d.requireApiKey) ?? false;
   const defStrip = bool("defaults.stripPrefix", d.stripPrefix) ?? true;
 
@@ -225,7 +257,7 @@ export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "in
     }
     const allowedFields = [
       "id", "path", "upstream", "algorithm", "limit", "windowSeconds",
-      "failMode", "requireApiKey", "stripPrefix", "tiers", "_comment",
+      "failMode", "mode", "requireApiKey", "stripPrefix", "tiers", "_comment",
     ];
     for (const key of Object.keys(entry)) {
       if (!allowedFields.includes(key)) problems.push(`${where} has unknown field "${key}"`);
@@ -287,6 +319,7 @@ export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "in
       limit,
       windowSeconds,
       failMode: oneOf(`${where}.failMode`, entry.failMode, FAIL_MODES) ?? defFailMode,
+      mode: oneOf(`${where}.mode`, entry.mode, MODES) ?? defMode,
       requireApiKey: bool(`${where}.requireApiKey`, entry.requireApiKey) ?? defRequire,
       stripPrefix: bool(`${where}.stripPrefix`, entry.stripPrefix) ?? defStrip,
       tiers,
@@ -298,7 +331,41 @@ export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "in
       `Invalid gateway config (${source}):\n` + problems.map((p) => `  - ${p}`).join("\n")
     );
   }
-  return { routes, apiKeys, source };
+  const warnings = memoryWarnings(routes);
+  for (const route of routes) {
+    if (route.mode === "shadow" && route.failMode === "closed") {
+      warnings.push(
+        `route "${route.id}": failMode "closed" has no effect while mode is "shadow" ` +
+          `(a shadow route never rejects, including during a Redis outage)`
+      );
+    }
+  }
+  return { routes, apiKeys, source, warnings };
+}
+
+/**
+ * One warning per sliding-window route (or tier) whose limit makes a single
+ * client's Redis footprint large, with the measured estimate and the cheaper
+ * alternative. Warn, not fail: a high sliding-window limit is a legitimate
+ * choice when exact accounting matters more than memory.
+ */
+export function memoryWarnings(routes: RouteConfig[]): string[] {
+  const warnings: string[] = [];
+  for (const route of routes) {
+    if (route.algorithm !== "sliding-window") continue;
+    const limits: Array<[string, number]> = [["", route.limit]];
+    for (const [tier, policy] of Object.entries(route.tiers)) limits.push([tier, policy.limit]);
+    for (const [tier, limit] of limits) {
+      if (limit <= SLIDING_WINDOW_WARN_LIMIT) continue;
+      const kb = Math.round((limit * SLIDING_WINDOW_BYTES_PER_ENTRY) / 1024);
+      warnings.push(
+        `route "${route.id}"${tier ? ` tier "${tier}"` : ""}: sliding-window with limit ${limit} can use about ` +
+          `${kb} KB of Redis memory per active client (about ${SLIDING_WINDOW_BYTES_PER_ENTRY} bytes per request ` +
+          `in the window). token-bucket uses about 152 bytes per client at any limit.`
+      );
+    }
+  }
+  return warnings;
 }
 
 /** Read and validate a config file from disk. */
@@ -316,4 +383,14 @@ export function loadConfigFile(path: string, defaults: ConfigDefaults): GatewayC
     throw new ConfigError(`GATEWAY_CONFIG file "${path}" is not valid JSON: ${(err as Error).message}`);
   }
   return parseConfig(parsed, defaults, path);
+}
+
+/**
+ * Short, stable hash of what the gateway enforces (routes and key hashes,
+ * not the file's comments or where it was read from). Two replicas showing
+ * the same version are enforcing the same policy.
+ */
+export function configVersion(config: GatewayConfig): string {
+  const body = JSON.stringify({ routes: config.routes, apiKeys: config.apiKeys });
+  return createHash("sha256").update(body).digest("hex").slice(0, 12);
 }

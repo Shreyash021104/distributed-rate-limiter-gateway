@@ -12,6 +12,9 @@ client.collectDefaultMetrics({ register: registry });
  *   anything, which nothing else in the system would otherwise reveal.
  * - failed_closed: the limiter could not run and the route is configured to
  *   reject rather than run unmetered (failMode "closed"), so it got a 503.
+ * - shadow_rejected: the route is in shadow mode and the limiter said no,
+ *   but the request was let through anyway. This is the number to watch
+ *   before switching a route to enforce: it is exactly who would get a 429.
  * - unauthorized: the route requires an API key and none (or an unknown one)
  *   was sent. Never reaches Redis.
  *
@@ -59,5 +62,30 @@ export const upstreamErrorsTotal = new client.Counter({
   name: "gateway_upstream_errors_total",
   help: "Requests that passed the rate limit but failed while being proxied upstream",
   labelNames: ["algorithm", "code", "route"] as const,
+  registers: [registry],
+});
+
+/**
+ * Config reloads by result: "applied" (new policy live), "unchanged" (file
+ * re-read, identical content, nothing rebuilt), "rejected" (invalid file; the
+ * previous policy keeps serving). Alert on rejected: it means the file on
+ * disk is not what the gateway is enforcing.
+ */
+export const configReloadsTotal = new client.Counter({
+  name: "gateway_config_reloads_total",
+  help: "Route config reload attempts, by result (applied, unchanged, rejected)",
+  labelNames: ["result", "trigger"] as const,
+  registers: [registry],
+});
+
+/**
+ * Always 1, labeled with the short hash of the config currently being
+ * enforced. Comparing this label across replicas answers "did every instance
+ * pick up the change?" in one query.
+ */
+export const configInfo = new client.Gauge({
+  name: "gateway_config_info",
+  help: "The route config version this instance is enforcing (value is always 1)",
+  labelNames: ["version"] as const,
   registers: [registry],
 });

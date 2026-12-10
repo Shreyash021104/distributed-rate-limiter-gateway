@@ -103,7 +103,10 @@ export function rateLimitMiddleware(limiterOrPolicy: Limiter | RoutePolicy) {
       limiterErrorsTotal.inc({ algorithm, reason, route });
       res.setHeader("X-RateLimit-Enforced", "false");
 
-      if (policy.failMode === "closed") {
+      // A shadow route never blocks because of the limiter, so it never fails
+      // closed either: the whole promise of shadow mode is that turning it on
+      // cannot change what a client sees.
+      if (policy.failMode === "closed" && policy.mode !== "shadow") {
         // Some routes (login, password reset, payments) would rather refuse
         // than run unmetered: an outage of the limiter must not become an
         // open door for credential stuffing. 503 with a short Retry-After
@@ -137,6 +140,21 @@ export function rateLimitMiddleware(limiterOrPolicy: Limiter | RoutePolicy) {
       limiterCheckDuration.observe({ algorithm, outcome: failOutcome }, elapsedSeconds());
       observeOnFinish(res, algorithm, failOutcome, start);
       console.error(`[${route}/${algorithm}] limiter check failed (${reason}), failing open:`, err);
+      next();
+      return;
+    }
+
+    if (policy.mode === "shadow") {
+      // Same limiter, same Redis counters, same key as enforce mode, so the
+      // numbers are exactly what enforcing would produce. The only
+      // difference is that nothing reaches the client: no 429 and no
+      // RateLimit headers advertising a budget that is not being applied.
+      // Flipping the route to "enforce" (a config reload, no restart) then
+      // starts rejecting precisely the requests counted here.
+      const shadowOutcome = result.allowed ? "allowed" : "shadow_rejected";
+      requestsTotal.inc({ algorithm, outcome: shadowOutcome, route, tier });
+      limiterCheckDuration.observe({ algorithm, outcome: shadowOutcome }, elapsedSeconds());
+      observeOnFinish(res, algorithm, shadowOutcome, start);
       next();
       return;
     }
