@@ -1,5 +1,5 @@
 {
-  "_comment": "Route policy for the gateway. Point GATEWAY_CONFIG at a copy of this file. Longest path prefix wins. API keys are stored as SHA-256 only: generate with `npm run hash-key -- <key>`. The two keys below are the public demo keys 'demo-pro' and 'demo-partner'; replace them before exposing the gateway to anything real.",
+  "_comment": "Route policy for the gateway. Point GATEWAY_CONFIG at a copy of this file. Longest path prefix wins. API keys are stored as SHA-256 only: generate with `npm run hash-key -- <key>`. The two keys below are the public demo keys 'demo-pro' and 'demo-partner'; replace them before exposing the gateway to anything real. Edits to this file are applied live on SIGHUP, or automatically when GATEWAY_CONFIG_WATCH=true; an invalid edit is refused and the previous policy keeps running.",
   "defaults": {
     "algorithm": "sliding-window",
     "limit": 20,
@@ -29,6 +29,15 @@
       "limit": 5,
       "windowSeconds": 60,
       "failMode": "closed"
+    },
+    {
+      "_comment": "Shadow mode: the limit is checked and counted (outcome=\"shadow_rejected\" in /metrics) but never enforced. Watch who would be limited, then change mode to \"enforce\" and reload; no restart needed.",
+      "id": "export",
+      "path": "/api/export",
+      "algorithm": "token-bucket",
+      "limit": 3,
+      "windowSeconds": 60,
+      "mode": "shadow"
     },
     {
       "_comment": "Partner API: only listed keys get in; everyone else gets 401 without touching Redis.",
