@@ -54,8 +54,23 @@ function describeRoute(r: RouteConfig): string {
     .join(",");
   return (
     `${r.path} ${r.algorithm} ${r.limit}/${r.windowSeconds}s fail-${r.failMode} ${r.mode}` +
-    `${r.requireApiKey ? " key-required" : ""}${tiers ? ` tiers:${tiers}` : ""} -> ${r.upstream}`
+    `${r.requireApiKey ? " key-required" : ""}${tiers ? ` tiers:${tiers}` : ""}` +
+    `${limitByLabel(r)} -> ${r.upstream}`
   );
+}
+
+function limitByLabel(r: RouteConfig): string {
+  const req = r.requireIdentity ? "!" : "";
+  switch (r.limitBy.type) {
+    case "auto":
+      return "";
+    case "ip":
+      return " by:ip";
+    case "header":
+      return ` by:header:${r.limitBy.header}${req}`;
+    case "jwt":
+      return ` by:jwt:${r.limitBy.claim}${req}`;
+  }
 }
 
 /**
@@ -90,6 +105,11 @@ export function diffConfigs(before: GatewayConfig, after: GatewayConfig): string
   if (added || removed || retiered) {
     changes.push(`~ api keys: ${added} added, ${removed} removed, ${retiered} moved to another tier`);
   }
+  // Settings are printed (they are not secret); the HMAC secret is never part
+  // of the summary, and keys appear only as short fingerprints.
+  const jwtBefore = JSON.stringify(before.jwt?.summary ?? null);
+  const jwtAfter = JSON.stringify(after.jwt?.summary ?? null);
+  if (jwtBefore !== jwtAfter) changes.push(`~ jwt: ${jwtBefore}  =>  ${jwtAfter}`);
   return changes;
 }
 

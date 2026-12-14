@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Redis } from "ioredis";
-import type { ApiKeyEntry, RouteConfig } from "./config.js";
+import type { ApiKeyEntry, JwtSettings, RouteConfig } from "./config.js";
 import type { Algorithm, Limiter } from "./limiters/types.js";
 import { DEFAULT_TIER, type RoutePolicy } from "./routePolicy.js";
 import { TokenBucketLimiter } from "./limiters/tokenBucket.js";
@@ -59,18 +59,38 @@ export function createLimiter(
  * boot, so no allocation or config lookup beyond a Map get happens per
  * request.
  */
-export function buildRoutePolicy(route: RouteConfig, keys: ApiKeyIndex, client?: Redis): RoutePolicy {
+export function buildRoutePolicy(
+  route: RouteConfig,
+  keys: ApiKeyIndex,
+  client?: Redis,
+  jwt?: JwtSettings
+): RoutePolicy {
   const base = createLimiter(route.algorithm, route.limit, route.windowSeconds, client);
   const byTier = new Map<string, Limiter>();
   for (const [tier, policy] of Object.entries(route.tiers)) {
     byTier.set(tier, createLimiter(route.algorithm, policy.limit, policy.windowSeconds, client));
   }
+  const jwtTiers = new Set(jwt?.summary.tiers ?? []);
   return {
     routeId: route.id,
     algorithm: route.algorithm,
     failMode: route.failMode,
     mode: route.mode,
     requireApiKey: route.requireApiKey,
+    limitBy: route.limitBy,
+    requireIdentity: route.requireIdentity,
+    ...(route.limitBy.type === "jwt" && jwt
+      ? {
+          jwt: {
+            verifier: jwt.verifier,
+            tierClaim: jwt.summary.tierClaim,
+            forTier(tier: string | undefined) {
+              if (tier === undefined || !jwtTiers.has(tier)) return { tier: DEFAULT_TIER, limiter: base };
+              return { tier, limiter: byTier.get(tier) ?? base };
+            },
+          },
+        }
+      : {}),
     resolve(apiKey) {
       const tier = keys.tierFor(apiKey);
       if (tier === undefined) return { tier: DEFAULT_TIER, limiter: base, known: false };

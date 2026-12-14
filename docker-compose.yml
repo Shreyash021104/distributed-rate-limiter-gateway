@@ -63,6 +63,11 @@ services:
       # save by writing a new file; a single-file bind mount then keeps
       # showing the old content. Mount a directory if yours does.)
       GATEWAY_CONFIG_WATCH: "true"
+      # HMAC secret for the example's JWT route (/api/me). A demo value so the
+      # quick start needs no setup; override it (GATEWAY_JWT_SECRET=... docker
+      # compose up) or switch the config to RS256 with your IdP's public key
+      # before anything real goes through this gateway.
+      GATEWAY_JWT_SECRET: ${GATEWAY_JWT_SECRET:-demo-only-secret-change-me-0123456789abcdef}
     volumes:
       - ./gateway.config.example.json:/app/gateway.config.json:ro
     ports:
@@ -81,6 +86,7 @@ services:
       TRUST_PROXY: 0
       GATEWAY_CONFIG: /app/gateway.config.json
       GATEWAY_CONFIG_WATCH: "true"
+      GATEWAY_JWT_SECRET: ${GATEWAY_JWT_SECRET:-demo-only-secret-change-me-0123456789abcdef}
     ports:
       - "8081:8080"
 

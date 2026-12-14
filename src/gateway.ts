@@ -134,7 +134,7 @@ function buildRouter(config: GatewayConfig, options: GatewayOptions): Router {
   for (const route of ordered) {
     router.use(
       route.path,
-      rateLimitMiddleware(buildRoutePolicy(route, keys, options.redis)),
+      rateLimitMiddleware(buildRoutePolicy(route, keys, options.redis, config.jwt)),
       proxyFor(route, options.upstreamTimeoutMs)
     );
   }
@@ -202,6 +202,21 @@ function proxyFor(route: RouteConfig, upstreamTimeoutMs: number) {
   });
 }
 
+/** ", per <identity>" for the startup log and reload diff; empty for the default. */
+export function describeLimitBy(r: RouteConfig): string {
+  const missing = r.requireIdentity ? " (required)" : " (else IP)";
+  switch (r.limitBy.type) {
+    case "auto":
+      return "";
+    case "ip":
+      return ", per IP";
+    case "header":
+      return `, per header ${r.limitBy.header}${missing}`;
+    case "jwt":
+      return `, per JWT ${r.limitBy.claim}${missing}`;
+  }
+}
+
 /** One line per route for the startup log, so the effective policy is visible. */
 export function describeRoutes(config: GatewayConfig): string[] {
   return config.routes.map((r) => {
@@ -211,7 +226,8 @@ export function describeRoutes(config: GatewayConfig): string[] {
     return (
       `  ${r.path} -> ${r.upstream}  [${r.algorithm} ${r.limit}/${r.windowSeconds}s, fail ${r.failMode}` +
       `${r.mode === "shadow" ? ", SHADOW (measuring only, never rejects)" : ""}` +
-      `${r.requireApiKey ? ", key required" : ""}${tiers ? `, tiers: ${tiers}` : ""}]`
+      `${r.requireApiKey ? ", key required" : ""}${tiers ? `, tiers: ${tiers}` : ""}` +
+      `${describeLimitBy(r)}]`
     );
   });
 }

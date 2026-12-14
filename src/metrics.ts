@@ -89,3 +89,17 @@ export const configInfo = new client.Gauge({
   labelNames: ["version"] as const,
   registers: [registry],
 });
+
+/**
+ * Bearer tokens refused on routes that limit by a JWT claim, by reason
+ * (expired, signature, issuer, audience, algorithm, malformed, ...). A jump
+ * in "expired" usually means a client stopped refreshing; a jump in
+ * "signature" after a key rotation means a replica has the old public key.
+ * Neither is visible from the 401 count alone.
+ */
+export const jwtRejectionsTotal = new client.Counter({
+  name: "gateway_jwt_rejections_total",
+  help: "Bearer tokens refused on JWT-keyed routes, by route and reason",
+  labelNames: ["route", "reason"] as const,
+  registers: [registry],
+});

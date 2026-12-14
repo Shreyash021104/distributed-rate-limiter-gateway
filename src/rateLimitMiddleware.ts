@@ -1,45 +1,23 @@
 import type { Request, Response, NextFunction } from "express";
-import { createHash } from "node:crypto";
 import type { Limiter } from "./limiters/types.js";
 import { policyFromLimiter, type RoutePolicy } from "./routePolicy.js";
+import { identify } from "./identity.js";
 import {
   requestsTotal,
   requestDuration,
   limiterCheckDuration,
   limiterErrorsTotal,
+  jwtRejectionsTotal,
 } from "./metrics.js";
 
-// Requests are keyed by API key when present, falling back to client IP.
-// In production you'd require the API key and reject anonymous traffic
-// outright; falling back to IP here just means the demo works out of the
-// box without a client sending credentials.
+// Requests are keyed by the identity the route's `limitBy` names (see
+// identity.ts): by default the API key when present, falling back to client
+// IP, so the demo works out of the box without a client sending credentials.
 //
 // The IP path is only trustworthy if `trust proxy` is configured to match
-// the real deployment (see env.ts) — behind a load balancer with the default
+// the real deployment (see env.ts): behind a load balancer with the default
 // setting, req.ip is the balancer's address and every anonymous client in
 // the world lands in one shared bucket.
-// Whatever the client sends becomes part of a Redis key, so its length can't
-// be the client's choice. Unbounded, a caller can send a 16KB API key header
-// (Node's limit) and mint a 16KB Redis key per request, each with a distinct
-// value — turning a rate limiter, of all things, into a memory amplifier
-// pointed at the store it depends on. Measured before this cap: a 7,000
-// character header produced a 7,018 byte Redis key and was accepted.
-//
-// Oversized values are hashed rather than rejected: the point is to bound the
-// key, not to guess which long strings are legitimate. A hash keeps the
-// mapping stable, so an unusual-but-real key is still limited consistently
-// instead of being handed a fresh bucket per request.
-const MAX_KEY_MATERIAL_LENGTH = 128;
-
-function boundKeyMaterial(value: string): string {
-  if (value.length <= MAX_KEY_MATERIAL_LENGTH) return value;
-  return `h:${createHash("sha256").update(value).digest("base64url")}`;
-}
-
-function clientKey(req: Request): string {
-  const apiKey = req.header("x-api-key");
-  return apiKey ? `key:${boundKeyMaterial(apiKey)}` : `ip:${boundKeyMaterial(req.ip ?? "unknown")}`;
-}
 
 // Which flavor of Redis failure caused a fail-open. Worth splitting: a
 // timeout means Redis is up but too slow to sit in the request path, while
@@ -72,7 +50,9 @@ export function rateLimitMiddleware(limiterOrPolicy: Limiter | RoutePolicy) {
     const start = process.hrtime.bigint();
     const elapsedSeconds = () => Number(process.hrtime.bigint() - start) / 1e9;
     const apiKey = req.header("x-api-key") || undefined;
-    const { tier, limiter, known } = policy.resolve(apiKey);
+    const resolved = policy.resolve(apiKey);
+    const { known } = resolved;
+    let { tier, limiter } = resolved;
     const algorithm = limiter.algorithm;
 
     // Checked before Redis is touched: an unauthenticated caller should cost
@@ -88,10 +68,29 @@ export function rateLimitMiddleware(limiterOrPolicy: Limiter | RoutePolicy) {
       return;
     }
 
+    // Who this request counts against. Like the key check above, this runs
+    // before Redis: verifying a token is CPU only (measured in COMPANY.md),
+    // and a forged or expired token must not cost a round-trip to the store.
+    const identity = identify(req, policy, apiKey);
+    if (!identity.ok) {
+      requestsTotal.inc({ algorithm, outcome: "unauthorized", route, tier });
+      if (identity.reason !== "missing") jwtRejectionsTotal.inc({ route, reason: identity.reason });
+      res.setHeader("WWW-Authenticate", identity.wwwAuthenticate);
+      res.status(401).json({ error: "Unauthorized", message: identity.message });
+      return;
+    }
+    // On a JWT-keyed route the verified token decides the tier, not the API
+    // key: the token is the credential the route is built around.
+    let tierFromToken = false;
+    if (identity.fromToken && policy.jwt) {
+      ({ tier, limiter } = policy.jwt.forTier(identity.jwtTier));
+      tierFromToken = tier !== "default";
+    }
+
     // Routes get separate budgets (a burst on /search must not eat /orders'
     // quota), and tiers get separate buckets so a key moved from free to pro
     // starts on the pro limit instead of inheriting a half-spent free bucket.
-    const key = policy.routeId ? `${policy.routeId}:${tier}:${clientKey(req)}` : clientKey(req);
+    const key = policy.routeId ? `${policy.routeId}:${tier}:${identity.key}` : identity.key;
 
     let result;
     let outcome: "allowed" | "rejected";
@@ -176,7 +175,7 @@ export function rateLimitMiddleware(limiterOrPolicy: Limiter | RoutePolicy) {
     res.setHeader("X-RateLimit-Remaining", String(remaining));
     res.setHeader("X-RateLimit-Reset", String(resetSeconds));
     res.setHeader("X-RateLimit-Algorithm", algorithm);
-    if (known) res.setHeader("X-RateLimit-Tier", tier);
+    if (known || tierFromToken) res.setHeader("X-RateLimit-Tier", tier);
 
     if (!result.allowed) {
       res.setHeader("Retry-After", String(Math.ceil(result.retryAfterMs / 1000)));
