@@ -7,6 +7,35 @@ the first version intended to be tagged (see COMPANY.md, "Open decisions").
 
 ## [Unreleased]
 
+## [1.3.0]
+
+### Added
+- Signing keys from the identity provider: `jwt.jwksUrl`, or
+  `jwt.oidcDiscovery: true` to find the JWKS through
+  `<issuer>/.well-known/openid-configuration` (the document's `issuer` must
+  match). Works with PEM `publicKeyFiles` side by side.
+- Key rotation without a restart: a token whose `kid` is not cached triggers
+  one refetch (at most one per 30 s, so made-up kids cannot flood the IdP).
+  Keys are cached for `jwt.jwksCacheSeconds` (default 600) and refreshed in the
+  background; a failed refresh keeps the last good keys. A config reload with
+  the same key source keeps the cached keys.
+- 503 with `Retry-After: 5` (reason `keys_unavailable`, outcome
+  `identity_unavailable`) when the IdP's keys have never been fetched, instead
+  of a 401 that would make clients discard a good token.
+- `/health` shows the key source, key count and last fetch time;
+  `gateway_jwks_refreshes_total{result}` and `gateway_jwks_keys` metrics.
+- `npm run demo-idp`: a local OpenID Connect issuer (discovery, JWKS, token
+  minting, rotation) for trying it without an account;
+  `gateway.config.oidc.example.json`.
+- `npm run test:jwks` in CI: rotation on a real gateway process, budgets not
+  reset by rotation, fake kids throttled, IdP down gives 503.
+- LAUNCH.md with draft launch posts (drafts only).
+
+### Security
+- JWKS: https only (http for localhost and 127.0.0.1), no redirects, 512 KB
+  and 100 key caps (enforced while streaming), RSA keys under 2048 bits and
+  symmetric (`oct`) or encryption keys ignored, private JWK members ignored.
+
 ## [1.2.0]
 
 ### Added

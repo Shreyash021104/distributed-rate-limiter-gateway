@@ -128,8 +128,8 @@ goes in the file; the file names the env var that holds it:
 ```
 
 - `algorithms`: `HS256/384/512` (with `secretEnv`, at least 32 bytes),
-  `RS256/384/512` or `ES256/384` (with `publicKeyFiles`, PEM, relative to the
-  config file). `none` is always refused, and an HS token is never checked
+  `RS256/384/512` or `ES256/384` (with keys from your identity provider, see
+  the next section, or `publicKeyFiles`, PEM, relative to the config file). `none` is always refused, and an HS token is never checked
   against a public key, which closes the classic algorithm-confusion attack.
 - Several `publicKeyFiles` are tried in turn, so a key rotation is: add the new
   key, reload, switch your issuer over, remove the old key, reload.
@@ -181,15 +181,85 @@ The claim or header value becomes part of a Redis key, which expires with the
 window. It is never logged and never used as a metric label (a test checks
 this), so a `sub` that is an email address does not end up in Prometheus.
 
-What it does not do yet: fetch keys from a JWKS URL (put the PEM in a file for
-now), or check revocation. It is a rate limiter that needs to know who you are,
-not a full auth layer; keep authenticating in your API.
+What it does not do: check revocation, or replace your auth. It is a rate
+limiter that needs to know who you are, not a full auth layer; keep
+authenticating in your API.
+
+### Keys straight from your identity provider (JWKS and OIDC discovery)
+
+Auth0, Okta, Keycloak, Cognito, Entra ID, Google and Clerk all publish their
+public signing keys as a JWKS at a URL, and rotate them on their own schedule.
+Point the gateway at the issuer and it finds the keys itself:
+
+```json
+"jwt": {
+  "algorithms": ["RS256"],
+  "issuer": "https://your-tenant.us.auth0.com/",
+  "oidcDiscovery": true
+}
+```
+
+or give the JWKS URL directly with `"jwksUrl": "https://.../jwks.json"`.
+
+- With `oidcDiscovery`, the gateway reads `<issuer>/.well-known/openid-configuration`
+  and takes `jwks_uri` from it. The document's `issuer` must match yours
+  exactly, so a discovery document cannot point trust at someone else's keys.
+- Keys are cached for `jwksCacheSeconds` (default 600, the 5 to 10 minutes
+  Auth0 recommends). When the cache is old it is refreshed in the background
+  while the current keys keep working, and a failed refresh keeps the last
+  good set, so an IdP blip does not log anyone out.
+- A token whose `kid` is not in the cache triggers one refetch: that is how a
+  rotation is picked up, on the next request, with no restart and no reload.
+  Those refetches are limited to one per 30 seconds, so a stream of tokens with
+  made-up `kid`s cannot turn the gateway into a load generator against your
+  IdP (whose JWKS endpoint is itself rate limited).
+- https only (plain http is allowed for `localhost` and `127.0.0.1`, for local
+  testing), no redirects, at most 512 KB and 100 keys. Only RSA (2048 bits or
+  more) and EC signature keys are used; a JWK's own `alg` is respected.
+- If the keys have never been fetched (IdP down at boot), a request with a
+  token gets `503` with `Retry-After: 5`, not `401`: the token may be fine,
+  and a 401 tells clients to throw it away. Counted as
+  `gateway_jwt_rejections_total{reason="keys_unavailable"}`.
+- `/health` shows where the keys come from, how many are loaded and when they
+  were fetched (never the keys themselves); `gateway_jwks_refreshes_total{result}`
+  and `gateway_jwks_keys` are in `/metrics`.
+
+Try it without an account: `npm run demo-idp` starts a tiny local issuer
+(discovery, JWKS, `/token?sub=...`, `POST /rotate`). A real session with
+`GATEWAY_CONFIG=gateway.config.oidc.example.json npm run dev`:
+
+```
+$ TOKEN=$(curl -s "http://127.0.0.1:9100/token?sub=alice")
+$ for i in 1 2 3 4; do curl -s -o /dev/null -w "%{http_code} " -H "Authorization: Bearer $TOKEN" localhost:8080/api/me; done
+200 200 200 429
+$ curl -s -X POST http://127.0.0.1:9100/rotate
+{"kid":"25ae18ee","published":["25ae18ee","4c01a00d"]}
+$ TOKEN2=$(curl -s "http://127.0.0.1:9100/token?sub=bob&plan=pro")
+$ curl -s -i -H "Authorization: Bearer $TOKEN2" localhost:8080/api/me | grep -iE "^HTTP|^ratelimit-(limit|remaining)|x-ratelimit-tier"
+HTTP/1.1 200 OK
+RateLimit-Limit: 100
+RateLimit-Remaining: 99
+X-RateLimit-Tier: pro
+$ curl -s localhost:8080/health    # the "jwks" part:
+"jwks": { "source": "discovery:http://127.0.0.1:9100", "keys": 2, "fetchedAt": "2026-12-14T20:47:44.477Z" }
+```
+
+Bob's token was signed with a key the gateway had never seen; it fetched the
+new set once and accepted it. `npm run test:jwks` (in CI) proves the same
+against a real gateway process, plus that a rotation does not reset anyone's
+budget and that 30 tokens with fake `kid`s cause at most one fetch.
+
+Cost: one small fetch per cache period per replica (the demo JWKS is 406 bytes
+for one key), about 144 fetches a day at the default. Measured on the same
+machine: the first token after boot waited about 26 to 29 ms for a local
+fetch (a real IdP is a network round trip away), and later fresh RS256 tokens
+cost 36 to 56 µs, the same order as PEM keys.
 
 ## How it compares
 
 | | Where it runs | Limit by a JWT claim | Measure-only mode | Multi-instance counters |
 |---|---|---|---|---|
-| **This gateway** | One Node process + your Redis | Yes, verified (`limitBy.jwtClaim`) | Yes (`mode: shadow`) | Redis Lua, proven in CI |
+| **This gateway** | One Node process + your Redis | Yes, verified, keys from your IdP's JWKS (`limitBy.jwtClaim`) | Yes (`mode: shadow`) | Redis Lua, proven in CI |
 | [Kong rate-limiting](https://developer.konghq.com/plugins/rate-limiting) | Kong Gateway (database or DB-less) | Users asked in 2019 and 2022 with no answer in the thread ([Kong Nation](https://discuss.konghq.com/t/jwt-claim-based-rate-limiting/3935)); per consumer instead | Not checked | `local`, `cluster` or `redis` |
 | [envoyproxy/ratelimit](https://github.com/lyft/ratelimit) | Go service called by Envoy | Through Envoy rate-limit descriptors set in Envoy config | Not checked | Redis |
 | [APISIX limit-count](https://www.mail-archive.com/notifications@apisix.apache.org/msg146217.html) | APISIX | Requested as a new `jwt_claim` key type (issue #11918) | Not checked | Redis |
@@ -197,6 +267,13 @@ not a full auth layer; keep authenticating in your API.
 | [Zuplo](https://zuplo.com/blog/2026/05/13/dont-rate-limit-by-ip) (hosted) | Hosted edge | Yes (`rateLimitBy: user`) | Not checked | Managed |
 
 "Not checked" means not verified for this table, not "absent".
+
+On JWKS specifically: Kong's open-source JWT plugin takes a static public key;
+users asked for JWKS URLs in [2018](https://discuss.konghq.com/t/jwks-support-in-the-jwt-plugin/388)
+and [2023](https://discuss.konghq.com/t/jwt-verification-via-jwks/11908) and
+were pointed to the OpenID Connect plugin in Kong's commercial edition.
+Envoy's `jwt_authn` filter fetches `remote_jwks`, but its docs say OpenID
+Connect discovery is not supported ([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/jwt_authn_filter)).
 
 ## Change limits live, and try them in shadow first
 
@@ -489,7 +566,7 @@ keep-alive socket doesn't delay exit on Node 22. Left alone rather than "fixed."
 
 ## Verifying it yourself
 
-Sixty-eight tests run on every push. The limiter tests cover each algorithm's boundaries, plus an atomicity
+125 tests run on every push. The limiter tests cover each algorithm's boundaries, plus an atomicity
 test that fires 50 simultaneous checks at one key and asserts exactly `limit` get
 through (a read-decide-write implementation passes every sequential test and fails that
 one). They run against a real Redis rather than a mock, because the logic under test
@@ -500,7 +577,7 @@ reimplementation of the thing being tested.
 npm test                       # limiters, HTTP contract, route config, tiers, fail modes, live reload, shadow mode
 ```
 
-Then four scripts exercise the actual running gateway, each spinning up its own
+Then five scripts exercise the actual running gateway, each spinning up its own
 throwaway gateway/upstream processes on dedicated ports so a run can't collide with
 anything else you have going:
 
@@ -509,6 +586,7 @@ npm run test:multi-instance    # two gateway instances, one Redis: proves the sh
 npm run test:boundary-burst    # measures fixed window's boundary burst vs sliding window's lack of one
 npm run test:redis-outage      # kills Redis: proves fail-open is fast, counted, and visible in /ready
 npm run test:hot-reload        # SIGHUPs a real gateway 3 times under load: 0 failed requests, broken config refused
+npm run test:jwks              # local IdP via OIDC discovery: key rotation, fake kids, IdP down = 503
 ```
 
 And the k6 load test, which needs a gateway actually running first:
