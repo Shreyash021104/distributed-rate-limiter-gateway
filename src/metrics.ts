@@ -16,7 +16,10 @@ client.collectDefaultMetrics({ register: registry });
  *   but the request was let through anyway. This is the number to watch
  *   before switching a route to enforce: it is exactly who would get a 429.
  * - unauthorized: the route requires an API key and none (or an unknown one)
- *   was sent. Never reaches Redis.
+ *   was sent, or a bearer token did not verify. Never reaches Redis.
+ * - identity_unavailable: the route limits by a JWT claim and the identity
+ *   provider's signing keys could not be fetched, so the token could not be
+ *   checked (503). Never reaches Redis.
  *
  * `route` and `tier` come from the gateway config, so their cardinality is
  * bounded by what the operator wrote, never by what clients send.
@@ -101,5 +104,25 @@ export const jwtRejectionsTotal = new client.Counter({
   name: "gateway_jwt_rejections_total",
   help: "Bearer tokens refused on JWT-keyed routes, by route and reason",
   labelNames: ["route", "reason"] as const,
+  registers: [registry],
+});
+
+/**
+ * Fetches of the identity provider's signing keys (JWKS), by result:
+ * "success", "error" (the last good keys stay in use), or "throttled" (a
+ * token with an unknown kid arrived within the minimum refetch interval and
+ * no fetch was made). Alert on a run of "error": once the IdP rotates, tokens
+ * signed with the new key will be refused until a fetch succeeds.
+ */
+export const jwksRefreshesTotal = new client.Counter({
+  name: "gateway_jwks_refreshes_total",
+  help: "JWKS signing key fetches, by result (success, error, throttled)",
+  labelNames: ["result"] as const,
+  registers: [registry],
+});
+
+export const jwksKeys = new client.Gauge({
+  name: "gateway_jwks_keys",
+  help: "Signing keys in the most recently fetched JWKS",
   registers: [registry],
 });

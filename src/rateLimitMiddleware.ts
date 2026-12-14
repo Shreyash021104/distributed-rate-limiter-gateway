@@ -71,10 +71,19 @@ export function rateLimitMiddleware(limiterOrPolicy: Limiter | RoutePolicy) {
     // Who this request counts against. Like the key check above, this runs
     // before Redis: verifying a token is CPU only (measured in COMPANY.md),
     // and a forged or expired token must not cost a round-trip to the store.
-    const identity = identify(req, policy, apiKey);
+    const identity = await identify(req, policy, apiKey);
     if (!identity.ok) {
-      requestsTotal.inc({ algorithm, outcome: "unauthorized", route, tier });
       if (identity.reason !== "missing") jwtRejectionsTotal.inc({ route, reason: identity.reason });
+      if (identity.status === 503) {
+        // The caller's token may be fine; the gateway could not get the
+        // identity provider's keys to check it. Saying 401 here would tell
+        // well-behaved clients to throw away a good token and log the user out.
+        requestsTotal.inc({ algorithm, outcome: "identity_unavailable", route, tier });
+        res.setHeader("Retry-After", "5");
+        res.status(503).json({ error: "Service Unavailable", message: identity.message });
+        return;
+      }
+      requestsTotal.inc({ algorithm, outcome: "unauthorized", route, tier });
       res.setHeader("WWW-Authenticate", identity.wwwAuthenticate);
       res.status(401).json({ error: "Unauthorized", message: identity.message });
       return;

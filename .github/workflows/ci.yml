@@ -70,6 +70,14 @@ jobs:
       - name: Run live-reload test
         run: npm run test:hot-reload
 
+      # A real gateway process finds a local identity provider by OpenID
+      # Connect discovery, then the IdP rotates its signing key: new tokens
+      # must verify on the next request with one refetch, budgets must not
+      # reset, made-up kids must not trigger refetch storms, and an
+      # unreachable IdP must give 503 (retry) rather than 401 (log out).
+      - name: Run JWKS key rotation test
+        run: npm run test:jwks
+
       - name: Start mock upstream and gateway for k6 load test
         run: |
           npm run mock-upstream &

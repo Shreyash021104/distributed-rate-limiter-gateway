@@ -10,7 +10,8 @@ the leadership team; decisions only Shreyash can make are marked as his.
 
 **One line:** a small, self-hostable API gateway that enforces rate limits
 correctly across any number of gateway instances, with per-route budgets,
-API-key or JWT-plan tiers, per-user limits keyed on a verified JWT claim, and a
+API-key or JWT-plan tiers, per-user limits keyed on a verified JWT claim (keys
+fetched from your identity provider's JWKS), and a
 fail-open or fail-closed choice per route, from one JSON file you can change
 live and try in shadow mode first.
 
@@ -32,6 +33,8 @@ and per-customer limits without running a full API management platform.
 | envoyproxy/ratelimit (Lyft) | Go service Envoy calls over gRPC; YAML "descriptors" per domain; Apache-2.0 [2] | Needs Envoy in front. Fail-open/closed is decided by the Envoy filter's failure mode, not the service. Here each route states it in the same file as its limit. |
 | express-rate-limit | Express middleware; "built-in memory store", a custom store needed "to share hit counts across multiple nodes"; MIT [3] | A library inside your app, not a gateway in front of it. Memory store by default, so the multi-instance bug is the default. |
 | Envoy Gateway / NGINX Gateway Fabric | Kubernetes gateways; both offer a measure-only mode: Envoy Gateway `shadowMode` ("the outcome is never enforced") [8], NGINX Gateway Fabric `dryRun` ("rate limit is not applied, but the number of excessive requests is accounted as usual") [9] | Kubernetes-only control planes. This has the same shadow mode on one Node process, plus live reload by SIGHUP or file watch, without Kubernetes. |
+| Kong JWT plugin (open source) | Takes a static public key; users asked for JWKS URLs in 2018 and 2023 and were pointed to the commercial OpenID Connect plugin [17][18] | JWKS and OIDC discovery are in the MIT core. |
+| Envoy `jwt_authn` | Fetches `remote_jwks` with a cache duration; docs say "OpenID Connect Discovery is not supported" [19] | Supports discovery, with the issuer check OIDC requires. |
 | APISIX limit-count | Apache gateway plugin; a `jwt_claim` key type was requested as a new feature in issue #11918 ("Currently, the `limit-count` plugin supports only static keys") [12] | Ships per-claim limits today, verified before use. |
 | Zuplo / Unkey (hosted) | Hosted API management with dynamic per-customer limits ("premium customers get higher throughput, free-tier users get a lower ceiling") [4] | Hosted and paid at scale. This is self-hosted, MIT, and the only cost is your Redis. |
 
@@ -48,20 +51,21 @@ hosted version is not on the roadmap.
 - Memory per client key, measured with `MEMORY USAGE` on Redis 7.0.15 (2026-12-09): token bucket 152 B, fixed window 104 B, sliding window 408 B at limit 5, 7,256 B at limit 100, 145,024 B at limit 1000.
 - So 10,000 active clients on a token bucket is about 1.5 MB; the same clients on a sliding window with limit 1000 is about 1.45 GB. Prefer token bucket for high tier limits.
 - JWT verification is CPU only, before Redis. Measured 2026-12-14 on one core (Xeon 2.1 GHz, Node 22.23): first verify HS256 7.0 us, RS256 30.5 us, ES256 87.6 us; repeat of a cached token about 0.2 us. At 1,000 rps of fresh ES256 tokens that is under 9% of one core; with normal token reuse it is negligible.
+- JWKS (measured 2026-12-15, same machine): the first token after boot waited 26 to 29 ms for a local fetch; later fresh RS256 tokens 36 to 56 us. One fetch per cache period per replica: about 144 a day at the 600 s default. Demo JWKS with one key is 406 bytes. Unknown-kid refetches capped at one per 30 s, because IdP JWKS endpoints are rate limited (Auth0 community thread, June 2026 [20]).
 - Upstash Redis free tier: 250 MB data, 500K commands per month; pay as you go $0.20 per 100K commands [5]. That is about $2 per million rate-limited requests.
 
-## Leadership status (after 2026-12-14 10:10 meeting)
+## Leadership status (after 2026-12-15 02:10 meeting)
 
 | Seat | Status | Top risk now |
 |---|---|---|
-| CEO | Per-user and per-tenant limits shipped; JWT APIs are now a supported setup. | Still no published release or users. |
-| CPO | `limitBy` (auto, ip, header, jwtClaim) with plan-claim tiers and a recorded demo. | Public keys from files only; no JWKS URL yet. |
-| CTO | 102 tests (was 68), JWT verifier tested against a separately written signer. | Redis Cluster still unverified. |
-| CISO | Verified claims only; `none` and algorithm confusion refused; secrets from env only. | Private vulnerability reporting is off (Shreyash). |
-| COO | CHANGELOG 1.2.0, version bumped. | 8 Dependabot PRs and the first release still waiting on Shreyash. |
-| CMO | README comparison table with sources. | No topics, 0 stars, no LAUNCH.md. |
-| CFO | JWT verify cost measured and cached. | No measured monthly cost for a hosted deployment yet. |
-| GC | No new dependencies; user ids never in logs or metrics (tested). | Demo JWT secret and keys are public; operators must replace them (documented). |
+| CEO | JWT limits now work with any OIDC identity provider by URL. | Still no published release or users. |
+| CPO | `jwksUrl` / `oidcDiscovery`, rotation without restart, demo IdP. | Operators still cannot see each key's live budget (admin endpoint). |
+| CTO | 125 tests (was 102) + 5 proof scripts incl. `test:jwks` in CI. | Redis Cluster still unverified. |
+| CISO | JWKS https-only, no redirects, size caps, issuer-matched discovery, weak/symmetric keys ignored, refetch throttle. 0 npm audit findings. | Private vulnerability reporting is off (Shreyash). |
+| COO | CHANGELOG 1.3.0, version bumped. | Release and 8 Dependabot PRs still wait on Shreyash. |
+| CMO | LAUNCH.md drafted. | Topics still unset (API write refused here); 0 stars. |
+| CFO | JWKS fetch and verify cost measured. | No measured monthly cost for a hosted deployment yet. |
+| GC | No new dependency; key material never in /health. | Demo IdP and demo secrets are public; must never be used for real. |
 
 ## Roadmap (prioritised)
 
@@ -73,15 +77,16 @@ hosted version is not on the roadmap.
 6. [ ] Admin endpoint (off by default, auth required) showing effective routes and each key's current budget [CPO]
 7. [ ] Redis Cluster support verified with a test (scripts are single-key today) [CTO]
 8. [ ] OpenTelemetry tracing across gateway and upstream [CTO]
-9. [ ] Launch drafts in LAUNCH.md per the social post rules [CMO]
+9. [x] Launch drafts in LAUNCH.md per the social post rules [CMO] (2026-12-15)
 10. [ ] Repo topics, description and homepage via the REST API [CMO]
 11. [ ] Good first issues (3-5) [COO/CMO] (issue/PR templates done 2026-12-10)
 12. [x] Config-driven routes: per-route limits, API-key tiers, required keys, per-route fail mode [CPO/CEO] (2026-12-09)
 13. [x] Patch critical/high dependency advisories, lockfile from npmjs.org [CISO] (2026-12-09)
 14. [x] Shadow mode per route: measure a limit on live traffic before enforcing it [CPO] (2026-12-10)
 15. [ ] Keys from a store (Redis) instead of the file, for thousands of customers [CTO/CPO]
-16. [ ] JWKS URL support: fetch and cache the issuer's signing keys instead of PEM files [CTO/CISO]
+16. [x] JWKS URL and OIDC discovery: fetch, cache and rotate the issuer's signing keys [CPO/CTO/CISO] (2026-12-15)
 17. [ ] Per-claim limits beyond identity: e.g. a different limit per `scope` or per client app (`azp`) [CPO]
+18. [ ] Token revocation hook (deny list in Redis by `jti`) for compromised tokens [CISO]
 
 ## Launch readiness checklist
 
@@ -97,20 +102,22 @@ hosted version is not on the roadmap.
 - [x] Package or container publishing workflow prepared, with Shreyash's steps [COO]
 - [x] Cost and business model section with real measured or sourced numbers [CFO]
 - [ ] Repo description, homepage and GitHub topics set via the REST API (description set; topics write refused from this environment, so Shreyash sets them) [CMO]
-- [ ] LAUNCH.md drafted per the social post rules [CMO]
+- [x] LAUNCH.md drafted per the social post rules [CMO] (2026-12-15)
 
-**Launch ready: no (9 of 13).**
+**Launch ready: no (10 of 13).**
 
 ## Open decisions for Shreyash
 
-- Publish the first release, now v1.2.0 (it includes everything in 1.1.0): Releases > Draft a new release > new tag `v1.2.0` on main > paste the 1.2.0 and 1.1.0 sections of CHANGELOG.md > Publish. This runs `.github/workflows/image.yml`, which pushes `ghcr.io/shreyash021104/distributed-rate-limiter-gateway:1.2.0` and `:latest` with the built-in GITHUB_TOKEN (no secret needed). Then, if he wants the image pullable by anyone, open the package (Profile > Packages) > Package settings > Change visibility > Public.
+- Publish the first release, now v1.3.0 (it includes everything in 1.1.0 and 1.2.0): Releases > Draft a new release > new tag `v1.3.0` on main > paste the 1.3.0, 1.2.0 and 1.1.0 sections of CHANGELOG.md > Publish. This runs `.github/workflows/image.yml`, which pushes `ghcr.io/shreyash021104/distributed-rate-limiter-gateway:1.3.0` and `:latest` with the built-in GITHUB_TOKEN (no secret needed). Then, if he wants the image pullable by anyone, open the package (Profile > Packages) > Package settings > Change visibility > Public.
 - Review the 8 open Dependabot PRs (#8 to #15). All checks are green; express 5.3, ioredis 6, http-proxy-middleware 4 and the Node 25 base image are major bumps worth reading first.
 - Enable private vulnerability reporting (repo Settings > Code security) so SECURITY.md's primary channel works.
 - Whether the live Render demo should keep tracking `main` (it now serves the config-driven gateway; with no `GATEWAY_CONFIG` set it keeps the old 3 demo routes).
-- Set GitHub topics (repo page > About > gear icon): rate-limiting, api-gateway, redis, lua, nodejs, typescript, distributed-systems, rate-limiter. The API write was refused from the automated environment on 2026-12-10.
+- Set GitHub topics (repo page > About > gear icon): rate-limiting, api-gateway, redis, lua, nodejs, typescript, distributed-systems, rate-limiter, jwt, jwks. The API write was refused from the automated environment on 2026-12-10 and again on 2026-12-15.
+- Rewrite and post the LAUNCH.md drafts only when he wants to; nothing has been posted.
 
 ## Decision Log
 
+- **2026-12-15 02:10.** Shipped signing keys from the identity provider: `jwt.jwksUrl` or `jwt.oidcDiscovery`, cached with background refresh, one throttled refetch per unknown `kid` (rotation without restart), 503 when keys were never available, `/health` and metrics, a local demo IdP and `test:jwks` in CI. CPO's proposal won under CISO's conditions; CTO's Redis Cluster test deferred again. LAUNCH.md drafts and CHANGELOG 1.3.0 bundled. [Minutes](meetings/2026-12-15-0210.md).
 - **2026-12-14 10:10.** Shipped per-route client identity: limit per verified JWT claim (e.g. `sub`, `org.id`) or per header, with the token's `plan` claim choosing the tier, 401s with RFC 6750 challenges and a rejection-reason metric. CPO's proposal won under CISO's verification conditions; CTO's Redis Cluster test deferred (scripts are single-key already). README comparison table and CHANGELOG 1.2.0 bundled. [Minutes](meetings/2026-12-14-1010.md).
 
 - **2026-12-09.** Shreyash approved running this repo without required PR approvals (approving review count 0) while keeping the required CI status check `build-and-test`. Recorded by the first meeting.
@@ -135,3 +142,8 @@ hosted version is not on the roadmap.
 14. Zuplo, "Why Rate Limiting by IP Breaks Your API" (2026-05-13): https://zuplo.com/blog/2026/05/13/dont-rate-limit-by-ip (`rateLimitBy` values `user`, `ip`, `function`, `all`; vendor content)
 15. Kong Docs, rate limiting by header value with Key Auth: https://developer.konghq.com/support/kong-gateway-rate-limiting-by-header-value-w-key-auth-plugin/ (uses Rate Limiting Advanced plus Key Auth plus Consumer Groups)
 16. Not verified this run: Kong plugin `limit_by` option values (the plugin page could not be fetched); envoyproxy/ratelimit shadow mode. Both are marked "Not checked" in the README table.
+17. Kong Nation, "JWKS support in the JWT plugin" (2018-01-16): https://discuss.konghq.com/t/jwks-support-in-the-jwt-plugin/388 ("The JWT plugin currently requires a public key to be provided."; answer: OpenID Connect plugin, "only included in commercial version of Kong")
+18. Kong Nation, "JWT verification via JWKS" (2023-09-15): https://discuss.konghq.com/t/jwt-verification-via-jwks/11908 (plugin "only has the ability to hold a static public key for verification")
+19. Envoy JWT Authentication filter docs (1.41.0-dev): https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/jwt_authn_filter (`remote_jwks` "also specify cache duration"; "OpenID Connect Discovery is not supported"). Default cache duration not stated on that page; not verified.
+20. Auth0 JSON Web Key Sets: https://auth0.com/docs/secure/tokens/json-web-tokens/json-web-key-sets ("Cache the JWKS for 5-10 minutes"; unknown `kid`: invalidate and refetch; "Limit how often you refetch on a cache miss"). Auth0 community "JWKS Rate Limit Question" (2026-06-16): https://community.auth0.com/t/jwks-rate-limit-question/200883 (community reply, not staff, about 429s on `/.well-known/jwks.json`).
+21. Show HN rules: https://news.ycombinator.com/showhn.html ; r/selfhosted rules wiki (stored copy): https://axebps-redlib.hf.space/r/selfhosted/wiki/rules ; r/javascript blurb via https://thehiveindex.com/communities/r-node/ (not checked on reddit.com).

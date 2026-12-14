@@ -56,6 +56,9 @@ server.listen(env.port, () => {
     `Gateway [${env.instanceId}] listening on http://localhost:${env.port}\n` +
       `Routes from ${config.source} (version ${app.currentConfig().version}):\n${describeRoutes(config).join("\n")}` +
       (config.apiKeys.length ? `\nAPI keys loaded: ${config.apiKeys.length}` : "") +
+      (config.jwt?.jwks
+        ? `\nJWT signing keys from ${config.jwt.jwks.description} (cached ${config.jwt.summary.jwksCacheSeconds}s, see /health)`
+        : "") +
       (reloader
         ? `\nLive reload: send SIGHUP to pid ${process.pid}` +
           (env.gatewayConfigWatch ? `, or edit the file (polled every ${env.gatewayConfigWatchIntervalMs}ms)` : "")

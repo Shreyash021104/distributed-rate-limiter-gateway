@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve as resolvePath } from "node:path";
 import type { Algorithm } from "./limiters/types.js";
 import { JWT_ALGORITHMS, JwtVerifier, loadPublicKey, type JwtAlgorithm } from "./jwt.js";
+import { JwksSource, jwksUrlProblem } from "./jwks.js";
 
 // Route policy: which paths the gateway serves, where each one is proxied,
 // and how each one is limited. Before this file existed every request got the
@@ -60,11 +61,16 @@ export interface JwtSummary {
   secretEnv?: string;
   /** Short SHA-256 fingerprints of the public keys (SPKI DER). */
   publicKeyFingerprints: string[];
+  /** Where keys are fetched from: a JWKS URL, or "discovery:<issuer>". */
+  jwks?: string;
+  jwksCacheSeconds?: number;
 }
 
 export interface JwtSettings {
   verifier: JwtVerifier;
   summary: JwtSummary;
+  /** Present when keys are fetched from the identity provider. */
+  jwks?: JwksSource;
 }
 
 export interface TierPolicy {
@@ -202,6 +208,8 @@ export interface ParseOptions {
   env?: NodeJS.ProcessEnv;
   /** Directory that relative paths in the file (jwt.publicKeyFiles) resolve against. */
   baseDir?: string;
+  /** HTTP client for JWKS and discovery fetches (tests inject one). Defaults to global fetch. */
+  fetchImpl?: typeof fetch;
 }
 
 /** Validate an already-parsed config object. Throws ConfigError listing every problem. */
@@ -484,8 +492,8 @@ function parseJwt(
     return undefined;
   }
   const allowed = [
-    "algorithms", "secretEnv", "publicKeyFiles", "issuer", "audience",
-    "clockToleranceSeconds", "requireExp", "tierClaim", "tiers", "_comment",
+    "algorithms", "secretEnv", "publicKeyFiles", "jwksUrl", "oidcDiscovery", "jwksCacheSeconds",
+    "issuer", "audience", "clockToleranceSeconds", "requireExp", "tierClaim", "tiers", "_comment",
   ];
   for (const key of Object.keys(value)) {
     if (key === "secret") {
@@ -567,11 +575,7 @@ function parseJwt(
       });
     }
   }
-  if (usesKeys && value.publicKeyFiles === undefined) {
-    problems.push(`jwt.algorithms includes an RS or ES algorithm, so jwt.publicKeyFiles is required`);
-  }
-
-  const optionalString = (field: "issuer" | "audience" | "tierClaim"): string | undefined => {
+  const optionalString = (field: "issuer" | "audience" | "tierClaim" | "jwksUrl"): string | undefined => {
     const v = value[field];
     if (v === undefined) return undefined;
     if (typeof v !== "string" || v.length === 0) {
@@ -583,6 +587,47 @@ function parseJwt(
   const issuer = optionalString("issuer");
   const audience = optionalString("audience");
   const tierClaim = optionalString("tierClaim");
+
+  // Keys from the identity provider: a JWKS URL, or the issuer's OpenID
+  // Connect discovery document, which names the JWKS URL.
+  const jwksUrl = optionalString("jwksUrl");
+  if (jwksUrl !== undefined) {
+    const problem = jwksUrlProblem(jwksUrl);
+    if (problem) problems.push(`jwt.jwksUrl ${problem}, got ${JSON.stringify(jwksUrl)}`);
+  }
+  let oidcDiscovery = false;
+  if (value.oidcDiscovery !== undefined) {
+    if (typeof value.oidcDiscovery !== "boolean") problems.push(`jwt.oidcDiscovery must be true or false`);
+    else oidcDiscovery = value.oidcDiscovery;
+  }
+  if (oidcDiscovery) {
+    if (issuer === undefined) {
+      problems.push(`jwt.oidcDiscovery needs jwt.issuer: the keys are found at <issuer>/.well-known/openid-configuration`);
+    } else {
+      const problem = jwksUrlProblem(issuer);
+      if (problem) problems.push(`jwt.issuer ${problem} when jwt.oidcDiscovery is true, got ${JSON.stringify(issuer)}`);
+    }
+    if (jwksUrl !== undefined) problems.push(`set either jwt.jwksUrl or jwt.oidcDiscovery, not both`);
+  }
+  const fetchesKeys = jwksUrl !== undefined || oidcDiscovery;
+  if (fetchesKeys && !usesKeys) {
+    problems.push(`jwt.${jwksUrl !== undefined ? "jwksUrl" : "oidcDiscovery"} is set but jwt.algorithms has no RS or ES algorithm`);
+  }
+  let jwksCacheSeconds = 600;
+  if (value.jwksCacheSeconds !== undefined) {
+    const c = value.jwksCacheSeconds;
+    if (typeof c !== "number" || !Number.isInteger(c) || c < 30 || c > 86400) {
+      problems.push(`jwt.jwksCacheSeconds must be an integer from 30 to 86400, got ${JSON.stringify(c)}`);
+    } else {
+      jwksCacheSeconds = c;
+    }
+    if (!fetchesKeys) problems.push(`jwt.jwksCacheSeconds is set but neither jwt.jwksUrl nor jwt.oidcDiscovery is`);
+  }
+  if (usesKeys && value.publicKeyFiles === undefined && !fetchesKeys) {
+    problems.push(
+      `jwt.algorithms includes an RS or ES algorithm, so one of jwt.jwksUrl, jwt.oidcDiscovery or jwt.publicKeyFiles is required`
+    );
+  }
   if (tierClaim !== undefined && !CLAIM_PATTERN.test(tierClaim)) {
     problems.push(`jwt.tierClaim must be a claim name or dotted path like "plan", got ${JSON.stringify(tierClaim)}`);
   }
@@ -625,6 +670,13 @@ function parseJwt(
   }
 
   if (problems.length > before) return undefined;
+  const jwks = fetchesKeys
+    ? new JwksSource({
+        ...(jwksUrl !== undefined ? { url: jwksUrl } : { discoveryIssuer: issuer }),
+        cacheSeconds: jwksCacheSeconds,
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      })
+    : undefined;
   const summary: JwtSummary = {
     algorithms,
     ...(issuer !== undefined ? { issuer } : {}),
@@ -635,13 +687,16 @@ function parseJwt(
     tiers,
     ...(secretEnv !== undefined ? { secretEnv } : {}),
     publicKeyFingerprints: fingerprints,
+    ...(jwks ? { jwks: jwks.description, jwksCacheSeconds } : {}),
   };
   return {
     summary,
+    ...(jwks ? { jwks } : {}),
     verifier: new JwtVerifier({
       algorithms,
       secret,
       publicKeys,
+      jwks,
       issuer,
       audience,
       clockToleranceSeconds,

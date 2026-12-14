@@ -1,0 +1,26 @@
+{
+  "_comment": "Per-user limits for an API whose tokens come from an OpenID Connect identity provider (Auth0, Okta, Keycloak, Cognito, Entra ID, Google, or `npm run demo-idp` locally). The gateway reads <issuer>/.well-known/openid-configuration, fetches the signing keys from its jwks_uri, caches them for jwksCacheSeconds, and refetches once when a token names a key it has not seen (a rotation). No PEM files, no restart when the IdP rotates. Use https in production; plain http is accepted only for localhost and 127.0.0.1. Instead of oidcDiscovery you can set \"jwksUrl\" directly.",
+  "defaults": {
+    "upstream": "http://localhost:9000",
+    "algorithm": "token-bucket",
+    "windowSeconds": 60
+  },
+  "jwt": {
+    "algorithms": ["RS256"],
+    "issuer": "http://127.0.0.1:9100",
+    "oidcDiscovery": true,
+    "jwksCacheSeconds": 600,
+    "tierClaim": "plan",
+    "tiers": ["pro"]
+  },
+  "routes": [
+    {
+      "id": "me",
+      "path": "/api/me",
+      "limit": 3,
+      "limitBy": { "jwtClaim": "sub" },
+      "requireIdentity": true,
+      "tiers": { "pro": { "limit": 100 } }
+    }
+  ]
+}
