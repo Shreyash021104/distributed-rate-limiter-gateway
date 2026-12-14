@@ -58,8 +58,9 @@ describe("config defaults", () => {
 
   it("accepts the shipped example config", () => {
     const file = path.join(import.meta.dirname, "..", "gateway.config.example.json");
-    const config = loadConfigFile(file, defaults);
-    assert.equal(config.routes.length, 7);
+    const config = loadConfigFile(file, defaults, { GATEWAY_JWT_SECRET: "x".repeat(32) });
+    assert.equal(config.routes.length, 8);
+    assert.deepEqual(config.routes.find((r) => r.id === "me")?.limitBy, { type: "jwt", claim: "sub" });
     assert.equal(config.routes.find((r) => r.id === "export")?.mode, "shadow");
     assert.deepEqual(config.warnings, [], "the example config should boot without warnings");
     const search = config.routes.find((r) => r.id === "search");
