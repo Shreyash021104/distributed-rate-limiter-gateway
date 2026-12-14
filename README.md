@@ -56,6 +56,8 @@ What each route can set:
 | `mode` | `enforce` | `shadow` checks and counts the limit but never rejects. See [below](#change-limits-live-and-try-them-in-shadow-first). |
 | `requireApiKey` | `false` | Only keys listed in `apiKeys` get in; anything else gets `401` without touching Redis. |
 | `stripPrefix` | `true` | `false` forwards `/partner/v1/x` as-is instead of `/v1/x`. |
+| `limitBy` | `"auto"` | Who a request is counted against: `"auto"` (X-API-Key, else IP), `"ip"`, `{"header": "X-Tenant-Id"}`, or `{"jwtClaim": "sub"}` (a verified token's claim). See [below](#limit-per-user-or-per-tenant-not-per-ip). |
+| `requireIdentity` | `false` | With a header or JWT `limitBy`: `401` when the header or token is missing, instead of falling back to IP. |
 
 API keys are stored as SHA-256 only (`npm run hash-key -- <key>`, or pipe it on
 stdin to keep it out of shell history). A config with a plaintext key, an
@@ -90,6 +92,111 @@ Replace them before the gateway faces anything real.
 Metrics carry `route` and `tier` labels (bounded by your config, never by what
 clients send), so `sum by (route, outcome) (rate(gateway_requests_total[1m]))`
 shows which endpoint is rejecting whom.
+
+## Limit per user or per tenant, not per IP
+
+An IP is a bad stand-in for a user. A whole office behind one NAT address shares
+a single budget, and one person on a phone gets a new budget every time their
+network changes. If your API already knows who the caller is, the limit should
+follow that.
+
+Each route can say who it counts against with `limitBy`:
+
+- `{"jwtClaim": "sub"}`: the `sub` (or any claim, including nested paths like
+  `"org.id"`) of a **verified** bearer token. The gateway checks the signature,
+  `exp`, `nbf`, and the issuer and audience you configure before it trusts a
+  claim. An unverified claim is never used, because a caller could mint a new
+  subject per request and get a fresh budget every time.
+- `{"header": "X-Tenant-Id"}`: the value of a header that a proxy in front of
+  the gateway sets. The gateway warns at boot that this is only safe if that
+  proxy overwrites the header.
+- `"ip"`: always the client IP, even when an API key is sent.
+- `"auto"` (default): the original behaviour, X-API-Key if present, else IP.
+
+Tokens are verified with one top-level `jwt` section. The HMAC secret never
+goes in the file; the file names the env var that holds it:
+
+```json
+"jwt": {
+  "algorithms": ["RS256"],
+  "publicKeyFiles": ["idp-public.pem"],
+  "issuer": "https://login.example.com/",
+  "audience": "orders-api",
+  "tierClaim": "plan",
+  "tiers": ["pro", "enterprise"]
+}
+```
+
+- `algorithms`: `HS256/384/512` (with `secretEnv`, at least 32 bytes),
+  `RS256/384/512` or `ES256/384` (with `publicKeyFiles`, PEM, relative to the
+  config file). `none` is always refused, and an HS token is never checked
+  against a public key, which closes the classic algorithm-confusion attack.
+- Several `publicKeyFiles` are tried in turn, so a key rotation is: add the new
+  key, reload, switch your issuer over, remove the old key, reload.
+- `tierClaim` + `tiers`: the verified token's `plan` claim picks the route's
+  tier, the same `tiers` as API keys use. Values not listed in `tiers` get the
+  route's own limit, so a token cannot invent a tier or a metric label.
+- A token that is present but invalid always gets `401` with an RFC 6750
+  `WWW-Authenticate: Bearer error="invalid_token"` challenge, and is counted in
+  `gateway_jwt_rejections_total{route, reason}` (`expired`, `signature`,
+  `issuer`, `audience`, ...). A spike in `expired` usually means a client
+  stopped refreshing; a spike in `signature` after a rotation means a replica
+  still has the old key.
+
+Verification is CPU only, before any Redis call. Measured on one core of the
+CI-class machine this was built on (Xeon 2.1 GHz, Node 22): a first-time
+verify costs about 7 µs for HS256, 31 µs for RS256 and 88 µs for ES256. A
+client sends the same token until it expires, so the last 5,000 verified tokens
+are cached (expiry still re-checked on every request) and a repeat costs about
+0.2 µs.
+
+A real session against the example config (`docker compose up` sets a demo
+`GATEWAY_JWT_SECRET`; tokens minted with `npm run make-jwt`):
+
+```
+$ ALICE=$(npm run -s make-jwt -- sub=alice); BOB=$(npm run -s make-jwt -- sub=bob)
+$ CAROL=$(npm run -s make-jwt -- sub=carol plan=pro)
+$ for i in $(seq 12); do curl -s -o /dev/null -w "%{http_code} " localhost:8090/api/me -H "Authorization: Bearer $ALICE"; done
+200 200 200 200 200 200 200 200 200 200 429 429
+$ curl -s -o /dev/null -w "%{http_code}\n" localhost:8090/api/me -H "Authorization: Bearer $BOB"
+200
+$ curl -si localhost:8090/api/me -H "Authorization: Bearer $CAROL" | grep -iE "^ratelimit-limit|tier"
+RateLimit-Limit: 100
+X-RateLimit-Tier: pro
+$ EXPIRED=$(npm run -s make-jwt -- sub=alice ttl=-120)
+$ curl -si localhost:8090/api/me -H "Authorization: Bearer $EXPIRED" | grep -iE "^HTTP|www-auth|^\{"
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer error="invalid_token", error_description="Bearer token has expired"
+{"error":"Unauthorized","message":"Bearer token has expired"}
+$ curl -s -w " %{http_code}\n" localhost:8090/api/me
+{"error":"Unauthorized","message":"This route requires an Authorization: Bearer token"} 401
+$ curl -s localhost:8090/metrics | grep gateway_jwt_rejections
+gateway_jwt_rejections_total{route="me",reason="expired"} 1
+```
+
+Alice and Bob came from the same IP. Keyed by IP, Alice's ten requests would
+have used up Bob's budget too.
+
+The claim or header value becomes part of a Redis key, which expires with the
+window. It is never logged and never used as a metric label (a test checks
+this), so a `sub` that is an email address does not end up in Prometheus.
+
+What it does not do yet: fetch keys from a JWKS URL (put the PEM in a file for
+now), or check revocation. It is a rate limiter that needs to know who you are,
+not a full auth layer; keep authenticating in your API.
+
+## How it compares
+
+| | Where it runs | Limit by a JWT claim | Measure-only mode | Multi-instance counters |
+|---|---|---|---|---|
+| **This gateway** | One Node process + your Redis | Yes, verified (`limitBy.jwtClaim`) | Yes (`mode: shadow`) | Redis Lua, proven in CI |
+| [Kong rate-limiting](https://developer.konghq.com/plugins/rate-limiting) | Kong Gateway (database or DB-less) | Users asked in 2019 and 2022 with no answer in the thread ([Kong Nation](https://discuss.konghq.com/t/jwt-claim-based-rate-limiting/3935)); per consumer instead | Not checked | `local`, `cluster` or `redis` |
+| [envoyproxy/ratelimit](https://github.com/lyft/ratelimit) | Go service called by Envoy | Through Envoy rate-limit descriptors set in Envoy config | Not checked | Redis |
+| [APISIX limit-count](https://www.mail-archive.com/notifications@apisix.apache.org/msg146217.html) | APISIX | Requested as a new `jwt_claim` key type (issue #11918) | Not checked | Redis |
+| [express-rate-limit](https://unpkg.com/express-rate-limit@8.7.5/readme.md) | Inside your Express app | Write your own `keyGenerator` | No | Needs an external store |
+| [Zuplo](https://zuplo.com/blog/2026/05/13/dont-rate-limit-by-ip) (hosted) | Hosted edge | Yes (`rateLimitBy: user`) | Not checked | Managed |
+
+"Not checked" means not verified for this table, not "absent".
 
 ## Change limits live, and try them in shadow first
 
@@ -461,6 +568,9 @@ maximum even when it was a millisecond from a free slot.
 - **Keys live in a file.** Reload makes changing them cheap, but past a few
   thousand customers keys belong in a store (Redis or a database) with the
   file kept for routes.
+- **JWT public keys come from files.** Fine for one identity provider and a
+  rotation a year; with frequent rotation the gateway should fetch and cache the
+  issuer's JWKS URL itself instead of waiting for a file swap and a reload.
 - **No distributed tracing.** Prometheus metrics show *that* the gateway is
   rejecting a spike, not which upstream call chain triggered it. Wiring in
   OpenTelemetry (same pattern as the event-driven order system project) would close
