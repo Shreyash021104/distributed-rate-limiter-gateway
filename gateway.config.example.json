@@ -6,6 +6,14 @@
     "windowSeconds": 10,
     "failMode": "open"
   },
+  "jwt": {
+    "_comment": "Verifies bearer tokens for routes with limitBy jwtClaim. The HMAC secret is read from the env var named here, never from this file (docker compose sets a demo value). With an identity provider, use \"algorithms\": [\"RS256\"] and \"publicKeyFiles\": [\"idp-public.pem\"] instead. Mint a demo token with: npm run make-jwt -- sub=alice plan=pro",
+    "algorithms": ["HS256"],
+    "secretEnv": "GATEWAY_JWT_SECRET",
+    "issuer": "https://demo-issuer.local",
+    "tierClaim": "plan",
+    "tiers": ["pro"]
+  },
   "routes": [
     { "id": "tb", "path": "/api/tb", "algorithm": "token-bucket" },
     { "id": "sw", "path": "/api/sw", "algorithm": "sliding-window" },
@@ -38,6 +46,17 @@
       "limit": 3,
       "windowSeconds": 60,
       "mode": "shadow"
+    },
+    {
+      "_comment": "Per-user limit for a JWT-authenticated API: counted per verified 'sub' claim, not per IP, so a shared office NAT is not one bucket and a user cannot reset their budget by changing networks. The token's 'plan' claim picks the tier. No token: 401.",
+      "id": "me",
+      "path": "/api/me",
+      "algorithm": "token-bucket",
+      "limit": 10,
+      "windowSeconds": 60,
+      "limitBy": { "jwtClaim": "sub" },
+      "requireIdentity": true,
+      "tiers": { "pro": { "limit": 100 } }
     },
     {
       "_comment": "Partner API: only listed keys get in; everyone else gets 401 without touching Redis.",

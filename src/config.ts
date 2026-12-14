@@ -1,6 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { dirname, resolve as resolvePath } from "node:path";
 import type { Algorithm } from "./limiters/types.js";
+import { JWT_ALGORITHMS, JwtVerifier, loadPublicKey, type JwtAlgorithm } from "./jwt.js";
 
 // Route policy: which paths the gateway serves, where each one is proxied,
 // and how each one is limited. Before this file existed every request got the
@@ -28,6 +30,43 @@ export type FailMode = "open" | "closed";
  */
 export type RouteMode = "enforce" | "shadow";
 
+/**
+ * Who a request is counted against.
+ * - "auto": the X-API-Key header if sent, otherwise the client IP (the
+ *   gateway's original behaviour, and the default).
+ * - "ip": always the client IP, even when a key is sent.
+ * - header: the value of a named header (a tenant or user id set by a
+ *   trusted proxy in front of the gateway).
+ * - jwt: a claim of a signature-verified bearer token ("sub", "org_id",
+ *   "tenant.id"). Unverified claims are never used: a client could mint a
+ *   new subject per request and get a fresh budget each time.
+ */
+export type LimitBy =
+  | { type: "auto" }
+  | { type: "ip" }
+  | { type: "header"; header: string }
+  | { type: "jwt"; claim: string };
+
+/** Non-secret description of the JWT settings, for logs, diffs and the config version. */
+export interface JwtSummary {
+  algorithms: JwtAlgorithm[];
+  issuer?: string;
+  audience?: string;
+  clockToleranceSeconds: number;
+  requireExp: boolean;
+  tierClaim?: string;
+  tiers: string[];
+  /** Env var holding the HMAC secret (its name, never its value). */
+  secretEnv?: string;
+  /** Short SHA-256 fingerprints of the public keys (SPKI DER). */
+  publicKeyFingerprints: string[];
+}
+
+export interface JwtSettings {
+  verifier: JwtVerifier;
+  summary: JwtSummary;
+}
+
 export interface TierPolicy {
   limit: number;
   windowSeconds: number;
@@ -52,6 +91,13 @@ export interface RouteConfig {
   stripPrefix: boolean;
   /** Per-tier overrides of limit/windowSeconds. Keys not in any tier use the route's own limit. */
   tiers: Record<string, TierPolicy>;
+  /** Which identity each request is counted against. */
+  limitBy: LimitBy;
+  /**
+   * When the identity limitBy asks for is missing (no header, no token),
+   * reject with 401 (true) or fall back to the client IP (false).
+   */
+  requireIdentity: boolean;
 }
 
 export interface ApiKeyEntry {
@@ -65,6 +111,8 @@ export interface ApiKeyEntry {
 export interface GatewayConfig {
   routes: RouteConfig[];
   apiKeys: ApiKeyEntry[];
+  /** Present when the file has a "jwt" section. */
+  jwt?: JwtSettings;
   /** Where the config came from, for the startup log. */
   source: string;
   /**
@@ -97,6 +145,15 @@ const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const PATH_PATTERN = /^\/[A-Za-z0-9._~\-/]*$/;
 const TIER_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+// RFC 7230 token characters, which is what a header name may contain.
+const HEADER_PATTERN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
+const CLAIM_PATTERN = /^[A-Za-z0-9_:-]{1,64}(\.[A-Za-z0-9_:-]{1,64}){0,3}$/;
+// Headers the gateway or the HTTP stack already gives meaning to. Keying on
+// them is either pointless (Host) or a mistake (Authorization: use jwtClaim,
+// which verifies it; X-API-Key: use "auto", which also resolves its tier).
+const RESERVED_LIMIT_HEADERS = ["authorization", "x-api-key", "host", "cookie", "content-length"];
+// RFC 7518 section 3.2: an HMAC key must be at least as long as the hash output.
+const MIN_HMAC_SECRET_BYTES = 32;
 
 export interface ConfigDefaults {
   upstream: string;
@@ -123,6 +180,8 @@ export function demoConfig(defaults: ConfigDefaults): GatewayConfig {
     requireApiKey: false,
     stripPrefix: true,
     tiers: {},
+    limitBy: { type: "auto" },
+    requireIdentity: false,
   });
   return {
     routes: [route("tb", "token-bucket"), route("sw", "sliding-window"), route("fw", "fixed-window")],
@@ -138,15 +197,27 @@ function isObject(value: unknown): value is Json {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export interface ParseOptions {
+  /** Where secrets named by the file (jwt.secretEnv) are read from. Defaults to process.env. */
+  env?: NodeJS.ProcessEnv;
+  /** Directory that relative paths in the file (jwt.publicKeyFiles) resolve against. */
+  baseDir?: string;
+}
+
 /** Validate an already-parsed config object. Throws ConfigError listing every problem. */
-export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "inline"): GatewayConfig {
+export function parseConfig(
+  raw: unknown,
+  defaults: ConfigDefaults,
+  source = "inline",
+  parseOptions: ParseOptions = {}
+): GatewayConfig {
   const problems: string[] = [];
 
   if (!isObject(raw)) {
     throw new ConfigError(`${source}: config must be a JSON object with a "routes" array`);
   }
   for (const key of Object.keys(raw)) {
-    if (!["defaults", "routes", "apiKeys", "$schema", "_comment"].includes(key)) {
+    if (!["defaults", "routes", "apiKeys", "jwt", "$schema", "_comment"].includes(key)) {
       problems.push(`unknown top-level field "${key}"`);
     }
   }
@@ -243,6 +314,8 @@ export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "in
     apiKeys.push({ name, sha256: sha, tier: typeof tier === "string" ? tier : "" });
   });
 
+  const jwt = parseJwt(raw.jwt, problems, knownTiers, parseOptions);
+
   if (!Array.isArray(raw.routes) || raw.routes.length === 0) {
     problems.push(`"routes" must be a non-empty array`);
   }
@@ -257,7 +330,7 @@ export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "in
     }
     const allowedFields = [
       "id", "path", "upstream", "algorithm", "limit", "windowSeconds",
-      "failMode", "mode", "requireApiKey", "stripPrefix", "tiers", "_comment",
+      "failMode", "mode", "requireApiKey", "stripPrefix", "tiers", "limitBy", "requireIdentity", "_comment",
     ];
     for (const key of Object.keys(entry)) {
       if (!allowedFields.includes(key)) problems.push(`${where} has unknown field "${key}"`);
@@ -297,7 +370,7 @@ export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "in
         // A tier no key belongs to is almost always a typo ("Pro" vs "pro"),
         // and its only effect would be paying customers silently getting the
         // free limit.
-        problems.push(`${tw} is not the tier of any entry in apiKeys`);
+        problems.push(`${tw} is not the tier of any entry in apiKeys or listed in jwt.tiers`);
       }
       if (!isObject(tierValue)) {
         problems.push(`${tw} must be an object with "limit" and optionally "windowSeconds"`);
@@ -323,6 +396,8 @@ export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "in
       requireApiKey: bool(`${where}.requireApiKey`, entry.requireApiKey) ?? defRequire,
       stripPrefix: bool(`${where}.stripPrefix`, entry.stripPrefix) ?? defStrip,
       tiers,
+      limitBy: parseLimitBy(`${where}.limitBy`, entry.limitBy, problems, raw.jwt !== undefined),
+      requireIdentity: bool(`${where}.requireIdentity`, entry.requireIdentity) ?? false,
     });
   });
 
@@ -333,6 +408,20 @@ export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "in
   }
   const warnings = memoryWarnings(routes);
   for (const route of routes) {
+    if (route.limitBy.type === "header") {
+      // A header is whatever the client says it is. That is fine when a
+      // proxy in front of the gateway sets it, and a bypass when it does not:
+      // a caller rotating the value gets a fresh budget per request.
+      warnings.push(
+        `route "${route.id}": limitBy header "${route.limitBy.header}" is only as trustworthy as whoever sets it. ` +
+          `Make sure a proxy in front of the gateway overwrites it; otherwise a client can change it to get a new budget.`
+      );
+    }
+    if (route.requireIdentity && route.limitBy.type !== "header" && route.limitBy.type !== "jwt") {
+      warnings.push(`route "${route.id}": requireIdentity has no effect with limitBy "${route.limitBy.type}"`);
+    }
+  }
+  for (const route of routes) {
     if (route.mode === "shadow" && route.failMode === "closed") {
       warnings.push(
         `route "${route.id}": failMode "closed" has no effect while mode is "shadow" ` +
@@ -340,7 +429,225 @@ export function parseConfig(raw: unknown, defaults: ConfigDefaults, source = "in
       );
     }
   }
-  return { routes, apiKeys, source, warnings };
+  return { routes, apiKeys, ...(jwt ? { jwt } : {}), source, warnings };
+}
+
+function parseLimitBy(where: string, value: unknown, problems: string[], hasJwt: boolean): LimitBy {
+  if (value === undefined || value === "auto") return { type: "auto" };
+  if (value === "ip") return { type: "ip" };
+  if (isObject(value)) {
+    const keys = Object.keys(value);
+    if (keys.length === 1 && typeof value.header === "string") {
+      const header = value.header;
+      if (!HEADER_PATTERN.test(header)) {
+        problems.push(`${where}.header must be a header name like "X-Tenant-Id", got ${JSON.stringify(header)}`);
+      } else if (RESERVED_LIMIT_HEADERS.includes(header.toLowerCase())) {
+        problems.push(
+          `${where}.header "${header}" cannot be used: use limitBy "auto" for X-API-Key, ` +
+            `{"jwtClaim": "sub"} for Authorization (it verifies the token), or "ip"`
+        );
+      }
+      return { type: "header", header: header.toLowerCase() };
+    }
+    if (keys.length === 1 && typeof value.jwtClaim === "string") {
+      const claim = value.jwtClaim;
+      if (!CLAIM_PATTERN.test(claim)) {
+        problems.push(`${where}.jwtClaim must be a claim name or dotted path like "sub" or "org.id", got ${JSON.stringify(claim)}`);
+      }
+      if (!hasJwt) {
+        problems.push(`${where} limits by a JWT claim, but the config has no top-level "jwt" section to verify tokens with`);
+      }
+      return { type: "jwt", claim };
+    }
+  }
+  problems.push(
+    `${where} must be "auto", "ip", {"header": "<name>"} or {"jwtClaim": "<claim>"}, got ${JSON.stringify(value)}`
+  );
+  return { type: "auto" };
+}
+
+/**
+ * Validates the top-level "jwt" section and builds the verifier. Secrets
+ * never live in the file: the HMAC secret comes from the env var it names,
+ * and public keys from PEM files, re-read on every reload so a key rotation
+ * is a file swap plus SIGHUP.
+ */
+function parseJwt(
+  value: unknown,
+  problems: string[],
+  knownTiers: Set<string>,
+  options: ParseOptions
+): JwtSettings | undefined {
+  if (value === undefined) return undefined;
+  if (!isObject(value)) {
+    problems.push(`"jwt" must be an object`);
+    return undefined;
+  }
+  const allowed = [
+    "algorithms", "secretEnv", "publicKeyFiles", "issuer", "audience",
+    "clockToleranceSeconds", "requireExp", "tierClaim", "tiers", "_comment",
+  ];
+  for (const key of Object.keys(value)) {
+    if (key === "secret") {
+      problems.push(`jwt.secret is not allowed: put the secret in an environment variable and name it in jwt.secretEnv`);
+    } else if (!allowed.includes(key)) {
+      problems.push(`jwt has unknown field "${key}"`);
+    }
+  }
+  const before = problems.length;
+
+  const algorithms: JwtAlgorithm[] = [];
+  if (!Array.isArray(value.algorithms) || value.algorithms.length === 0) {
+    problems.push(`jwt.algorithms must be a non-empty array such as ["RS256"] (one of ${JWT_ALGORITHMS.join(", ")})`);
+  } else {
+    for (const alg of value.algorithms) {
+      if (typeof alg !== "string" || !JWT_ALGORITHMS.includes(alg as JwtAlgorithm)) {
+        problems.push(`jwt.algorithms contains ${JSON.stringify(alg)}; allowed: ${JWT_ALGORITHMS.join(", ")} ("none" is never allowed)`);
+      } else {
+        algorithms.push(alg as JwtAlgorithm);
+      }
+    }
+  }
+  const usesHmac = algorithms.some((a) => a.startsWith("HS"));
+  const usesKeys = algorithms.some((a) => !a.startsWith("HS"));
+
+  let secret: Buffer | undefined;
+  let secretEnv: string | undefined;
+  if (value.secretEnv !== undefined) {
+    if (typeof value.secretEnv !== "string" || !/^[A-Z_][A-Z0-9_]*$/.test(value.secretEnv)) {
+      problems.push(`jwt.secretEnv must be an environment variable name like "GATEWAY_JWT_SECRET"`);
+    } else {
+      secretEnv = value.secretEnv;
+      const raw = (options.env ?? process.env)[secretEnv];
+      if (!raw) {
+        problems.push(`jwt.secretEnv names ${secretEnv}, which is not set`);
+      } else if (Buffer.byteLength(raw, "utf-8") < MIN_HMAC_SECRET_BYTES) {
+        problems.push(`${secretEnv} must be at least ${MIN_HMAC_SECRET_BYTES} bytes for HMAC (RFC 7518 section 3.2)`);
+      } else {
+        secret = Buffer.from(raw, "utf-8");
+      }
+    }
+  }
+  if (usesHmac && value.secretEnv === undefined) {
+    problems.push(`jwt.algorithms includes an HS algorithm, so jwt.secretEnv is required`);
+  }
+  if (!usesHmac && value.secretEnv !== undefined) {
+    problems.push(`jwt.secretEnv is set but jwt.algorithms has no HS algorithm`);
+  }
+
+  const publicKeys: KeyObject[] = [];
+  const fingerprints: string[] = [];
+  if (value.publicKeyFiles !== undefined) {
+    if (!Array.isArray(value.publicKeyFiles) || value.publicKeyFiles.length === 0) {
+      problems.push(`jwt.publicKeyFiles must be a non-empty array of PEM file paths`);
+    } else {
+      value.publicKeyFiles.forEach((file, i) => {
+        if (typeof file !== "string" || file.length === 0) {
+          problems.push(`jwt.publicKeyFiles[${i}] must be a file path`);
+          return;
+        }
+        const full = resolvePath(options.baseDir ?? process.cwd(), file);
+        try {
+          const key = loadPublicKey(readFileSync(full, "utf-8"));
+          const type = key.asymmetricKeyType;
+          if (type !== "rsa" && type !== "ec") {
+            problems.push(`jwt.publicKeyFiles[${i}] ("${file}") is a ${type} key; only RSA and EC keys are supported`);
+            return;
+          }
+          if (!algorithms.some((a) => (type === "rsa" ? a.startsWith("RS") : a.startsWith("ES")))) {
+            problems.push(`jwt.publicKeyFiles[${i}] ("${file}") is an ${type.toUpperCase()} key but jwt.algorithms allows no ${type === "rsa" ? "RS" : "ES"} algorithm`);
+            return;
+          }
+          publicKeys.push(key);
+          const der = key.export({ type: "spki", format: "der" });
+          fingerprints.push(createHash("sha256").update(der).digest("hex").slice(0, 16));
+        } catch (err) {
+          problems.push(`jwt.publicKeyFiles[${i}] ("${file}") could not be read as a PEM public key: ${(err as Error).message}`);
+        }
+      });
+    }
+  }
+  if (usesKeys && value.publicKeyFiles === undefined) {
+    problems.push(`jwt.algorithms includes an RS or ES algorithm, so jwt.publicKeyFiles is required`);
+  }
+
+  const optionalString = (field: "issuer" | "audience" | "tierClaim"): string | undefined => {
+    const v = value[field];
+    if (v === undefined) return undefined;
+    if (typeof v !== "string" || v.length === 0) {
+      problems.push(`jwt.${field} must be a non-empty string`);
+      return undefined;
+    }
+    return v;
+  };
+  const issuer = optionalString("issuer");
+  const audience = optionalString("audience");
+  const tierClaim = optionalString("tierClaim");
+  if (tierClaim !== undefined && !CLAIM_PATTERN.test(tierClaim)) {
+    problems.push(`jwt.tierClaim must be a claim name or dotted path like "plan", got ${JSON.stringify(tierClaim)}`);
+  }
+
+  let clockToleranceSeconds = 30;
+  if (value.clockToleranceSeconds !== undefined) {
+    const t = value.clockToleranceSeconds;
+    if (typeof t !== "number" || !Number.isInteger(t) || t < 0 || t > 300) {
+      problems.push(`jwt.clockToleranceSeconds must be an integer from 0 to 300, got ${JSON.stringify(t)}`);
+    } else {
+      clockToleranceSeconds = t;
+    }
+  }
+  let requireExp = true;
+  if (value.requireExp !== undefined) {
+    if (typeof value.requireExp !== "boolean") problems.push(`jwt.requireExp must be true or false`);
+    else requireExp = value.requireExp;
+  }
+
+  const tiers: string[] = [];
+  if (value.tiers !== undefined) {
+    if (!Array.isArray(value.tiers)) {
+      problems.push(`jwt.tiers must be an array of tier names like ["free", "pro"]`);
+    } else {
+      for (const tier of value.tiers) {
+        if (typeof tier !== "string" || !TIER_PATTERN.test(tier) || tier === "default") {
+          problems.push(`jwt.tiers contains ${JSON.stringify(tier)}; tier names are lowercase like "pro" and "default" is reserved`);
+        } else {
+          tiers.push(tier);
+          knownTiers.add(tier);
+        }
+      }
+    }
+  }
+  if (tiers.length > 0 && tierClaim === undefined) {
+    problems.push(`jwt.tiers is set but jwt.tierClaim is not, so no token could ever select a tier`);
+  }
+  if (tierClaim !== undefined && tiers.length === 0) {
+    problems.push(`jwt.tierClaim is set but jwt.tiers is empty: list the claim values that are tiers (others get the route's own limit)`);
+  }
+
+  if (problems.length > before) return undefined;
+  const summary: JwtSummary = {
+    algorithms,
+    ...(issuer !== undefined ? { issuer } : {}),
+    ...(audience !== undefined ? { audience } : {}),
+    clockToleranceSeconds,
+    requireExp,
+    ...(tierClaim !== undefined ? { tierClaim } : {}),
+    tiers,
+    ...(secretEnv !== undefined ? { secretEnv } : {}),
+    publicKeyFingerprints: fingerprints,
+  };
+  return {
+    summary,
+    verifier: new JwtVerifier({
+      algorithms,
+      secret,
+      publicKeys,
+      issuer,
+      audience,
+      clockToleranceSeconds,
+      requireExp,
+    }),
+  };
 }
 
 /**
@@ -369,7 +676,11 @@ export function memoryWarnings(routes: RouteConfig[]): string[] {
 }
 
 /** Read and validate a config file from disk. */
-export function loadConfigFile(path: string, defaults: ConfigDefaults): GatewayConfig {
+export function loadConfigFile(
+  path: string,
+  defaults: ConfigDefaults,
+  env: NodeJS.ProcessEnv = process.env
+): GatewayConfig {
   let text: string;
   try {
     text = readFileSync(path, "utf-8");
@@ -382,7 +693,7 @@ export function loadConfigFile(path: string, defaults: ConfigDefaults): GatewayC
   } catch (err) {
     throw new ConfigError(`GATEWAY_CONFIG file "${path}" is not valid JSON: ${(err as Error).message}`);
   }
-  return parseConfig(parsed, defaults, path);
+  return parseConfig(parsed, defaults, path, { env, baseDir: dirname(resolvePath(path)) });
 }
 
 /**
@@ -391,6 +702,9 @@ export function loadConfigFile(path: string, defaults: ConfigDefaults): GatewayC
  * the same version are enforcing the same policy.
  */
 export function configVersion(config: GatewayConfig): string {
-  const body = JSON.stringify({ routes: config.routes, apiKeys: config.apiKeys });
+  // The JWT part is the non-secret summary: algorithms, issuer, audience and
+  // public key fingerprints. Rotating a public key therefore changes the
+  // version; the HMAC secret's value never enters it.
+  const body = JSON.stringify({ routes: config.routes, apiKeys: config.apiKeys, jwt: config.jwt?.summary ?? null });
   return createHash("sha256").update(body).digest("hex").slice(0, 12);
 }

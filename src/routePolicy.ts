@@ -3,7 +3,8 @@
 // depends only on this, so it (and its tests) can run without the app's
 // Redis connection being opened as a side effect of an import.
 
-import type { FailMode, RouteMode } from "./config.js";
+import type { FailMode, LimitBy, RouteMode } from "./config.js";
+import type { JwtVerifier } from "./jwt.js";
 import type { Algorithm, Limiter } from "./limiters/types.js";
 
 /**
@@ -25,6 +26,22 @@ export interface RoutePolicy {
    * config, which the middleware turns into a 401 on routes that require a key.
    */
   resolve(apiKey: string | undefined): { tier: string; limiter: Limiter; known: boolean };
+  /** Who requests are counted against. Absent means "auto" (API key, else IP). */
+  readonly limitBy?: LimitBy;
+  /** 401 instead of falling back to IP when the limitBy identity is missing. */
+  readonly requireIdentity?: boolean;
+  /** Verifier and tier mapping for limitBy jwt. */
+  readonly jwt?: {
+    verifier: JwtVerifier;
+    /** Claim whose value picks the tier, if any. */
+    tierClaim?: string;
+    /**
+     * Limiter for a tier name taken from a verified token. Unknown names get
+     * the route's own limit under the "default" label, so a token cannot
+     * invent metric labels or tiers.
+     */
+    forTier(tier: string | undefined): { tier: string; limiter: Limiter };
+  };
 }
 
 export const DEFAULT_TIER = "default";

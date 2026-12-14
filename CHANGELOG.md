@@ -7,6 +7,36 @@ the first version intended to be tagged (see COMPANY.md, "Open decisions").
 
 ## [Unreleased]
 
+## [1.2.0]
+
+### Added
+- Per-route client identity, `limitBy`: count requests per verified JWT claim
+  (`{"jwtClaim": "sub"}`, nested paths like `"org.id"`), per header
+  (`{"header": "X-Tenant-Id"}`), always per IP (`"ip"`), or as before
+  (`"auto"`: X-API-Key, else IP). `requireIdentity: true` returns 401 instead
+  of falling back to IP.
+- Top-level `jwt` section: HS256/384/512 (secret from the env var named in
+  `secretEnv`, never from the file, at least 32 bytes), RS256/384/512 and
+  ES256/384 (`publicKeyFiles`, several for rotation), `issuer`, `audience`,
+  `clockToleranceSeconds`, `requireExp`. `alg: none` and algorithm confusion
+  are refused. No new dependency (node:crypto).
+- `tierClaim` + `tiers`: a verified token's claim (e.g. `plan`) picks the
+  route's tier.
+- Invalid tokens get 401 with an RFC 6750 `WWW-Authenticate` challenge and are
+  counted in `gateway_jwt_rejections_total{route,reason}`.
+- Cache of the last 5,000 verified tokens (expiry re-checked on each hit).
+- `npm run make-jwt` to mint local test tokens; example route `/api/me`;
+  docker compose sets a demo `GATEWAY_JWT_SECRET`.
+- README: per-user/per-tenant limits section with a recorded session, and a
+  comparison table against Kong, envoyproxy/ratelimit, APISIX,
+  express-rate-limit and Zuplo, with sources.
+
+### Changed
+- Header-keyed routes log a boot/reload warning that the header must be set by
+  a trusted proxy. The reload diff now shows `limitBy` and JWT settings (never
+  the secret). The config version now also covers JWT settings and key
+  fingerprints, so versions differ from 1.1.0 for the same routes.
+
 ## [1.1.0]
 
 ### Added
