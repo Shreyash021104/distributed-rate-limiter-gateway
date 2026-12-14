@@ -55,6 +55,8 @@ export type Identity =
       message: string;
       reason: JwtFailure | "missing";
       wwwAuthenticate: string;
+      /** 401 for a bad or missing credential; 503 when the IdP's keys cannot be fetched. */
+      status: 401 | 503;
     };
 
 const JWT_MESSAGES: Record<JwtFailure, string> = {
@@ -67,6 +69,7 @@ const JWT_MESSAGES: Record<JwtFailure, string> = {
   missing_exp: "Bearer token has no expiry (exp)",
   issuer: "Bearer token was issued by an issuer this gateway does not accept",
   audience: "Bearer token is not intended for this audience",
+  keys_unavailable: "The identity provider's signing keys could not be fetched; try again shortly",
 };
 
 /**
@@ -77,11 +80,11 @@ const JWT_MESSAGES: Record<JwtFailure, string> = {
  * it is wrong (most often expired), and silently limiting them per IP would
  * hide that from both sides.
  */
-export function identify(req: Request, policy: RoutePolicy, apiKey: string | undefined): Identity {
+export async function identify(req: Request, policy: RoutePolicy, apiKey: string | undefined): Promise<Identity> {
   const limitBy = policy.limitBy ?? { type: "auto" };
   const missing = (what: string, wwwAuthenticate: string): Identity =>
     policy.requireIdentity
-      ? { ok: false, message: `This route requires ${what}`, reason: "missing", wwwAuthenticate }
+      ? { ok: false, message: `This route requires ${what}`, reason: "missing", wwwAuthenticate, status: 401 }
       : { ok: true, key: ipKey(req), source: "ip" };
 
   switch (limitBy.type) {
@@ -103,9 +106,19 @@ export function identify(req: Request, policy: RoutePolicy, apiKey: string | und
       const jwt = policy.jwt;
       const token = bearerToken(req.header("authorization"));
       if (!jwt || !token) return missing("an Authorization: Bearer token", "Bearer");
-      const result = jwt.verifier.verify(token);
+      const result = await jwt.verifier.verifyAsync(token);
       if (!result.ok) {
+        if (result.reason === "keys_unavailable") {
+          return {
+            ok: false,
+            message: JWT_MESSAGES.keys_unavailable,
+            reason: result.reason,
+            wwwAuthenticate: "Bearer",
+            status: 503,
+          };
+        }
         return {
+          status: 401,
           ok: false,
           message: JWT_MESSAGES[result.reason],
           reason: result.reason,

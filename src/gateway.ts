@@ -57,11 +57,16 @@ export function createGateway(options: GatewayOptions): Gateway {
   };
   configInfo.reset();
   configInfo.set({ version: live.version }, 1);
+  prefetchKeys(options.config);
 
   app.applyConfig = (config: GatewayConfig) => {
     // Built completely before it is published: if anything here throws, the
     // old policy is untouched and still serving.
     const router = buildRouter(config, options);
+    // A reload that keeps the same JWKS source keeps its cached keys, so
+    // editing a rate limit never makes the next token wait on the IdP.
+    config.jwt?.jwks?.adoptFrom(live.config.jwt?.jwks);
+    prefetchKeys(config);
     live = { config, router, version: configVersion(config), loadedAt: new Date() };
     configInfo.reset();
     configInfo.set({ version: live.version }, 1);
@@ -83,6 +88,9 @@ export function createGateway(options: GatewayOptions): Gateway {
       ok: true,
       instance: instanceId,
       config: { version: live.version, loadedAt: live.loadedAt.toISOString(), routes: live.config.routes.length },
+      // Which signing keys the gateway holds, so "why is every token a 401?"
+      // can be answered with one curl. Key material is never included.
+      ...(live.config.jwt?.jwks ? { jwks: live.config.jwt.jwks.status() } : {}),
     })
   );
 
@@ -117,6 +125,17 @@ export function createGateway(options: GatewayOptions): Gateway {
   app.use((req, res, next) => live.router(req, res, next));
 
   return app;
+}
+
+/**
+ * Starts fetching the identity provider's keys as soon as a config is
+ * loaded, so the first user request does not pay for the fetch. Errors are
+ * logged and counted inside JwksSource; a failure here is not fatal, because
+ * the next token with an unknown key retries.
+ */
+function prefetchKeys(config: GatewayConfig): void {
+  const jwks = config.jwt?.jwks;
+  if (jwks && !jwks.loaded) void jwks.refresh();
 }
 
 /**

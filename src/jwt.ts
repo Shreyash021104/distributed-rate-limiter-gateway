@@ -1,4 +1,5 @@
 import { createHmac, createPublicKey, timingSafeEqual, verify, type KeyObject } from "node:crypto";
+import type { JwksSource } from "./jwks.js";
 
 // Minimal, dependency-free JWT verification (RFC 7519 / RFC 7515 compact
 // form) for the one thing the gateway needs a token for: deciding WHO a
@@ -39,6 +40,8 @@ export interface JwtVerifierOptions {
   secret?: Buffer;
   /** Public keys for the RS and ES algorithms; several allow key rotation. */
   publicKeys?: KeyObject[];
+  /** Keys fetched from the identity provider's JWKS URL (see jwks.ts). */
+  jwks?: JwksSource;
   issuer?: string;
   audience?: string;
   /** Allowed clock difference for exp/nbf, in seconds. */
@@ -57,7 +60,13 @@ export type JwtFailure =
   | "not_yet_valid"
   | "missing_exp"
   | "issuer"
-  | "audience";
+  | "audience"
+  /**
+   * The token may well be valid, but the identity provider's keys could not
+   * be fetched (never loaded yet, and the fetch failed). Not the caller's
+   * fault, so it becomes a 503, not a 401.
+   */
+  | "keys_unavailable";
 
 export type JwtResult =
   | { ok: true; claims: Record<string, unknown> }
@@ -123,7 +132,8 @@ export class JwtVerifier {
     if (typeof alg !== "string" || !this.options.algorithms.includes(alg as JwtAlgorithm)) {
       return { ok: false, reason: "algorithm" };
     }
-    if (!this.signatureValid(alg as JwtAlgorithm, `${h}.${p}`, Buffer.from(s, "base64url"))) {
+    const kid = typeof header.kid === "string" && header.kid.length > 0 ? header.kid : undefined;
+    if (!this.signatureValid(alg as JwtAlgorithm, `${h}.${p}`, Buffer.from(s, "base64url"), kid)) {
       return { ok: false, reason: "signature" };
     }
 
@@ -147,6 +157,25 @@ export class JwtVerifier {
     return { ok: true, claims };
   }
 
+  /**
+   * verify(), plus one chance to fetch the identity provider's keys when the
+   * signature failed because the key it names is not cached yet: the normal
+   * case right after the IdP rotates, and on the very first request after
+   * boot. The refetch is throttled inside JwksSource, so a stream of tokens
+   * with made-up kids costs at most one fetch per interval.
+   */
+  async verifyAsync(token: string, nowSeconds?: number): Promise<JwtResult> {
+    const first = this.verify(token, nowSeconds);
+    const jwks = this.options.jwks;
+    if (first.ok || first.reason !== "signature" || !jwks) return first;
+    const kid = headerKid(token);
+    const unknownKey = !jwks.loaded || (kid !== undefined && !jwks.hasKid(kid));
+    if (!unknownKey) return first;
+    await jwks.refreshForUnknownKid();
+    if (!jwks.loaded) return { ok: false, reason: "keys_unavailable" };
+    return this.verify(token, nowSeconds);
+  }
+
   private checkTime(claims: Record<string, unknown>, nowSeconds: number): JwtFailure | undefined {
     const tol = this.options.clockToleranceSeconds;
     if (claims.exp === undefined) {
@@ -160,7 +189,7 @@ export class JwtVerifier {
     return undefined;
   }
 
-  private signatureValid(alg: JwtAlgorithm, signingInput: string, signature: Buffer): boolean {
+  private signatureValid(alg: JwtAlgorithm, signingInput: string, signature: Buffer, kid?: string): boolean {
     const hash = HASH[alg];
     if (alg.startsWith("HS")) {
       const secret = this.options.secret;
@@ -169,7 +198,8 @@ export class JwtVerifier {
       return expected.length === signature.length && timingSafeEqual(expected, signature);
     }
     const data = Buffer.from(signingInput);
-    for (const key of this.options.publicKeys ?? []) {
+    const candidates = [...(this.options.publicKeys ?? []), ...(this.options.jwks?.keysFor(kid, alg) ?? [])];
+    for (const key of candidates) {
       const type = key.asymmetricKeyType;
       // Key type must match the algorithm family, or verification is not attempted.
       if (alg.startsWith("RS") && type !== "rsa") continue;
@@ -184,6 +214,17 @@ export class JwtVerifier {
       }
     }
     return false;
+  }
+}
+
+function headerKid(token: string): string | undefined {
+  const segment = token.split(".")[0];
+  try {
+    const header: unknown = JSON.parse(Buffer.from(segment, "base64url").toString("utf-8"));
+    const kid = (header as { kid?: unknown } | null)?.kid;
+    return typeof kid === "string" && kid.length > 0 ? kid : undefined;
+  } catch {
+    return undefined;
   }
 }
 
