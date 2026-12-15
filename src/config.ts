@@ -146,7 +146,7 @@ const SLIDING_WINDOW_BYTES_PER_ENTRY = 145;
 // The gateway's own endpoints are mounted before any route, so a route under
 // them would never receive traffic. Better to say so at boot than to leave a
 // user wondering why /metrics/foo never reaches their backend.
-const RESERVED_PATHS = ["/health", "/ready", "/metrics"];
+const RESERVED_PATHS = ["/health", "/ready", "/metrics", "/_admin"];
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const PATH_PATTERN = /^\/[A-Za-z0-9._~\-/]*$/;
 const TIER_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;

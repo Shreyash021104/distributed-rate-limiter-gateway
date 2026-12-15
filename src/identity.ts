@@ -33,6 +33,18 @@ export function boundKeyMaterial(value: string): string {
   return `h:${createHash("sha256").update(value).digest("base64url")}`;
 }
 
+/**
+ * The client part of the Redis key for an API key: its SHA-256, the same
+ * digest the config file stores. The raw key used to go into Redis as-is,
+ * which put every customer's secret in the keyspace where SCAN, MONITOR, a
+ * slowlog or a backup would show it to anyone with Redis access. The digest
+ * also lets the admin console name the customer ("acme") instead of showing
+ * an opaque string.
+ */
+export function apiKeyIdentity(apiKey: string): string {
+  return `key:${createHash("sha256").update(apiKey, "utf-8").digest("hex")}`;
+}
+
 function ipKey(req: Request): string {
   return `ip:${boundKeyMaterial(req.ip ?? "unknown")}`;
 }
@@ -90,7 +102,7 @@ export async function identify(req: Request, policy: RoutePolicy, apiKey: string
   switch (limitBy.type) {
     case "auto":
       return apiKey
-        ? { ok: true, key: `key:${boundKeyMaterial(apiKey)}`, source: "apiKey" }
+        ? { ok: true, key: apiKeyIdentity(apiKey), source: "apiKey" }
         : { ok: true, key: ipKey(req), source: "ip" };
 
     case "ip":

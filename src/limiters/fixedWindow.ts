@@ -1,7 +1,8 @@
 import type { Redis } from "ioredis";
 import { redis } from "../redis.js";
 import { registerScript } from "./registerScript.js";
-import type { Limiter, LimitResult } from "./types.js";
+import { scanKeys, type ScanResult } from "./scan.js";
+import { globEscape, type BudgetSnapshot, type InspectableLimiter, type LimitResult } from "./types.js";
 
 declare module "ioredis" {
   interface RedisCommander<Context> {
@@ -14,7 +15,7 @@ export interface FixedWindowOptions {
   windowSeconds: number;
 }
 
-export class FixedWindowLimiter implements Limiter {
+export class FixedWindowLimiter implements InspectableLimiter {
   readonly algorithm = "fixed-window" as const;
   readonly limit: number;
 
@@ -49,5 +50,49 @@ export class FixedWindowLimiter implements Limiter {
       retryAfterMs: allowed === 1 ? 0 : msUntilWindowRollover,
       resetMs: msUntilWindowRollover,
     };
+  }
+
+  private currentWindow(now: number): { bucket: number; msUntilRollover: number } {
+    const windowMs = this.options.windowSeconds * 1000;
+    return { bucket: Math.floor(now / windowMs), msUntilRollover: windowMs - (now % windowMs) };
+  }
+
+  /** Reads the current window's counter. Earlier windows no longer count, whatever they hold. */
+  async peekMany(keys: string[]): Promise<BudgetSnapshot[]> {
+    if (keys.length === 0) return [];
+    const { bucket, msUntilRollover } = this.currentWindow(Date.now());
+    const values = await this.client.mget(...keys.map((key) => `fw:${key}:${bucket}`));
+    const { limit } = this.options;
+    return values.map((value) => {
+      const count = value === null ? 0 : Number(value);
+      if (count === 0) return { limit, remaining: limit, retryAfterMs: 0, resetMs: 0, tracked: false };
+      return {
+        limit,
+        remaining: Math.max(0, limit - count),
+        retryAfterMs: count < limit ? 0 : msUntilRollover,
+        resetMs: msUntilRollover,
+        tracked: true,
+      };
+    });
+  }
+
+  async reset(key: string): Promise<number> {
+    return this.client.del(`fw:${key}:${this.currentWindow(Date.now()).bucket}`);
+  }
+
+  scan(prefix: string, maxKeys: number): Promise<ScanResult> {
+    return scanKeys(this.client, this.scanPattern(prefix), maxKeys);
+  }
+
+  scanPattern(prefix: string): string {
+    return `fw:${globEscape(prefix)}*`;
+  }
+
+  /** Only the current window's counter is live; older ones are just waiting for their TTL. */
+  logicalKey(redisKey: string): string | undefined {
+    if (!redisKey.startsWith("fw:")) return undefined;
+    const cut = redisKey.lastIndexOf(":");
+    if (cut <= 3 || redisKey.slice(cut + 1) !== String(this.currentWindow(Date.now()).bucket)) return undefined;
+    return redisKey.slice(3, cut);
   }
 }

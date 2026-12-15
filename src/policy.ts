@@ -71,6 +71,7 @@ export function buildRoutePolicy(
     byTier.set(tier, createLimiter(route.algorithm, policy.limit, policy.windowSeconds, client));
   }
   const jwtTiers = new Set(jwt?.summary.tiers ?? []);
+  const tierLimiters = new Map<string, Limiter>([[DEFAULT_TIER, base], ...byTier]);
   return {
     routeId: route.id,
     algorithm: route.algorithm,
@@ -79,6 +80,7 @@ export function buildRoutePolicy(
     requireApiKey: route.requireApiKey,
     limitBy: route.limitBy,
     requireIdentity: route.requireIdentity,
+    tierLimiters,
     ...(route.limitBy.type === "jwt" && jwt
       ? {
           jwt: {
