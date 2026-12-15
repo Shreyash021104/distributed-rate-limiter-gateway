@@ -7,6 +7,7 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import express from "express";
 import { rateLimitMiddleware } from "../src/rateLimitMiddleware.js";
 import type { Limiter, LimitResult } from "../src/limiters/types.js";
@@ -121,12 +122,13 @@ describe("key derivation", () => {
     assert.ok(!allowing.lastKey.includes(huge), "the raw oversized value must not reach Redis");
   });
 
-  it("keeps normal keys readable rather than hashing everything", async () => {
-    // Hashing unconditionally would make every Redis key opaque, which costs
-    // real debugging time for no benefit — the problem is only unbounded
-    // length.
+  it("never puts a raw API key into Redis, only its SHA-256", async () => {
+    // The key is a secret; Redis keys show up in SCAN, MONITOR, slowlogs and
+    // backups. The digest is the same one the config stores, which is how
+    // the admin console names the customer instead of showing a hash.
     await fetch(`${baseUrl}/allow`, { headers: { "X-API-Key": "customer-42" } });
-    assert.equal(allowing.lastKey, "key:customer-42");
+    assert.equal(allowing.lastKey, `key:${createHash("sha256").update("customer-42").digest("hex")}`);
+    assert.ok(!allowing.lastKey.includes("customer-42"));
   });
 
   it("gives two different oversized keys two different buckets", async () => {

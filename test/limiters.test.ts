@@ -13,7 +13,7 @@ import { Redis } from "ioredis";
 import { TokenBucketLimiter } from "../src/limiters/tokenBucket.js";
 import { SlidingWindowLimiter } from "../src/limiters/slidingWindow.js";
 import { FixedWindowLimiter } from "../src/limiters/fixedWindow.js";
-import type { Limiter } from "../src/limiters/types.js";
+import type { InspectableLimiter, Limiter } from "../src/limiters/types.js";
 import { closeRedis } from "../src/redis.js";
 
 // A client of its own, separate from the app's singleton, which doubles as a
@@ -233,5 +233,75 @@ describe("clock skew between gateway instances", () => {
 
     // 9 after the first spend, +5 refilled, capped at capacity, then -1.
     assert.equal(Number(tokens), capacity - 1);
+  });
+});
+
+describe("inspection (admin console): peek, reset, scan", () => {
+  const limiters: InspectableLimiter[] = [
+    new TokenBucketLimiter({ capacity: 3, refillRatePerSecond: 0.01 }, client),
+    new SlidingWindowLimiter({ limit: 3, windowMs: 60_000 }, client),
+    new FixedWindowLimiter({ limit: 3, windowSeconds: 600 }, client),
+  ];
+
+  for (const limiter of limiters) {
+    describe(limiter.algorithm, () => {
+      it("reports a full, untracked budget for a client Redis has never seen", async () => {
+        const [snap] = await limiter.peekMany([uniqueKey(`peek-new-${limiter.algorithm}`)]);
+        assert.deepEqual(snap, { limit: 3, remaining: 3, retryAfterMs: 0, resetMs: 0, tracked: false });
+      });
+
+      it("reads the same remaining budget a request would see, and peeking spends nothing", async () => {
+        const key = uniqueKey(`peek-${limiter.algorithm}`);
+        await limiter.check(key);
+        await limiter.check(key);
+        for (let i = 0; i < 5; i++) {
+          const [snap] = await limiter.peekMany([key]);
+          assert.equal(snap!.remaining, 1, "peek must not consume");
+          assert.equal(snap!.tracked, true);
+          assert.ok(snap!.resetMs > 0);
+          assert.equal(snap!.retryAfterMs, 0);
+        }
+        assert.equal((await limiter.check(key)).allowed, true, "the last unit is still there after peeking");
+        const [empty] = await limiter.peekMany([key]);
+        assert.equal(empty!.remaining, 0);
+        assert.ok(empty!.retryAfterMs > 0, "an exhausted client has a retry time");
+        assert.equal((await limiter.check(key)).allowed, false);
+      });
+
+      it("reset gives the client a full budget at once", async () => {
+        const key = uniqueKey(`reset-${limiter.algorithm}`);
+        for (let i = 0; i < 4; i++) await limiter.check(key);
+        assert.equal((await limiter.check(key)).allowed, false);
+        assert.equal(await limiter.reset(key), 1);
+        const [snap] = await limiter.peekMany([key]);
+        assert.equal(snap!.remaining, 3);
+        for (let i = 0; i < 3; i++) assert.equal((await limiter.check(key)).allowed, true);
+      });
+
+      it("scan finds live keys under a prefix and maps them back to the logical key", async () => {
+        const prefix = uniqueKey(`scan-${limiter.algorithm}`) + ":";
+        await limiter.check(`${prefix}a`);
+        await limiter.check(`${prefix}b`);
+        await limiter.check(`${prefix.slice(0, -1)}x:c`); // a different prefix that shares a stem
+        const found = await limiter.scan(prefix, 100);
+        const logical = found.keys.map((k) => limiter.logicalKey(k)).sort();
+        assert.deepEqual(logical, [`${prefix}a`, `${prefix}b`]);
+        assert.equal(found.truncated, false);
+        const capped = await limiter.scan(prefix, 1);
+        assert.equal(capped.keys.length, 1);
+        assert.equal(capped.truncated, true);
+      });
+    });
+  }
+
+  it("fixed window: a counter from an earlier window is not live state", () => {
+    const limiter = limiters[2]!;
+    assert.equal(limiter.logicalKey("fw:route:default:ip:1.2.3.4:1"), undefined);
+    const bucket = Math.floor(Date.now() / 600_000);
+    assert.equal(limiter.logicalKey(`fw:route:default:ip:::1:${bucket}`), "route:default:ip:::1");
+  });
+
+  it("escapes glob characters so a prefix is matched literally", () => {
+    assert.equal(limiters[0]!.scanPattern("a*b?[c]"), "tb:a\\*b\\?\\[c\\]*");
   });
 });
