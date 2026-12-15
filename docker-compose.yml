@@ -68,6 +68,10 @@ services:
       # compose up) or switch the config to RS256 with your IdP's public key
       # before anything real goes through this gateway.
       GATEWAY_JWT_SECRET: ${GATEWAY_JWT_SECRET:-demo-only-secret-change-me-0123456789abcdef}
+      # Turns on the operator console at http://localhost:8080/_admin. A demo
+      # value so the quick start needs no setup; set your own (ADMIN_TOKEN=...
+      # docker compose up) before exposing this anywhere.
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-demo-only-admin-token-change-me-0123456789}
     volumes:
       - ./gateway.config.example.json:/app/gateway.config.json:ro
     ports:
@@ -87,6 +91,7 @@ services:
       GATEWAY_CONFIG: /app/gateway.config.json
       GATEWAY_CONFIG_WATCH: "true"
       GATEWAY_JWT_SECRET: ${GATEWAY_JWT_SECRET:-demo-only-secret-change-me-0123456789abcdef}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-demo-only-admin-token-change-me-0123456789}
     ports:
       - "8081:8080"
 

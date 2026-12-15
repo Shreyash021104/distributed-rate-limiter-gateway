@@ -1,0 +1,335 @@
+// The admin console's page, script and styles, served by src/admin.ts at
+// /_admin, /_admin/app.js and /_admin/app.css. Kept as strings in the build
+// (no static directory to copy, no bundler) and free of any inline script or
+// style, so the page can run under a CSP of script-src 'self'.
+//
+// Every value that came from a client (an IP, a header value, a token
+// subject) is written with textContent, never innerHTML.
+
+export const ADMIN_PAGE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Gateway console</title>
+<link rel="stylesheet" href="/_admin/app.css">
+</head>
+<body>
+<header>
+  <h1>Gateway console</h1>
+  <p id="meta" class="muted">Not connected</p>
+</header>
+<main>
+  <p id="error" class="error" hidden></p>
+
+  <section id="login" class="card">
+    <h2>Connect</h2>
+    <p class="muted">Paste the gateway's <code>ADMIN_TOKEN</code>. It stays in this browser tab only.</p>
+    <form id="login-form">
+      <input id="token" type="password" autocomplete="off" placeholder="ADMIN_TOKEN" required>
+      <button type="submit">Connect</button>
+    </form>
+  </section>
+
+  <section id="app" hidden>
+    <div class="card">
+      <div class="row">
+        <h2>Routes</h2>
+        <button id="logout" class="link" type="button">Disconnect</button>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Path</th><th>Limit</th><th>Algorithm</th><th>Counted by</th><th>Mode</th><th>Tiers</th></tr></thead>
+          <tbody id="routes"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" id="route-panel" hidden>
+      <div class="row">
+        <h2 id="route-title"></h2>
+        <label class="muted"><input id="auto" type="checkbox" checked> refresh every 3 s</label>
+      </div>
+      <p id="route-summary" class="muted"></p>
+
+      <h3>Look up one client</h3>
+      <form id="lookup-form" class="lookup">
+        <select id="lookup-key"><option value="">Pick an API key, or type a client below</option></select>
+        <select id="lookup-tier"></select>
+        <input id="lookup-client" placeholder="ip:203.0.113.7, jwt:user-42 or hdr:tenant-a">
+        <button type="submit">Check budget</button>
+      </form>
+      <div id="lookup-result"></div>
+
+      <h3>Clients with state in Redis, most limited first</h3>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Client</th><th>Tier</th><th>Budget</th><th>Full again in</th><th></th></tr></thead>
+          <tbody id="clients"></tbody>
+        </table>
+      </div>
+      <p id="clients-note" class="muted"></p>
+    </div>
+  </section>
+</main>
+<script src="/_admin/app.js"></script>
+</body>
+</html>
+`;
+
+export const ADMIN_APP_CSS = `:root {
+  --bg: #f6f7f9; --card: #ffffff; --text: #1b1f24; --muted: #5b6470; --line: #dde1e6;
+  --accent: #2457c5; --ok: #1f7a3d; --warn: #a15c00; --bad: #b42318; --track: #e8ebef;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111418; --card: #1a1f25; --text: #e7eaee; --muted: #9aa4b0; --line: #2c333b;
+    --accent: #7aa2ff; --ok: #5cc287; --warn: #f0ae4c; --bad: #ff7b72; --track: #2c333b;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { padding: 16px; border-bottom: 1px solid var(--line); }
+header h1 { margin: 0; font-size: 18px; }
+main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+h2 { font-size: 16px; margin: 0; }
+h3 { font-size: 14px; margin: 20px 0 8px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+.row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.muted { color: var(--muted); }
+.error { background: var(--card); border: 1px solid var(--bad); color: var(--bad); border-radius: 8px; padding: 10px 12px; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; font-size: 12px; }
+tbody tr.route { cursor: pointer; }
+tbody tr.route:hover, tbody tr.selected { background: var(--track); }
+code { font-size: 12px; }
+form { display: flex; gap: 8px; flex-wrap: wrap; }
+input, select, button { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+input { min-width: 0; flex: 1 1 220px; }
+button { cursor: pointer; border-color: var(--accent); color: var(--accent); }
+button.link { border: none; padding: 0; }
+button:disabled { opacity: .5; cursor: default; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; border: 1px solid currentColor; }
+.badge.shadow { color: var(--warn); } .badge.enforce { color: var(--ok); } .badge.limited { color: var(--bad); }
+.bar { display: inline-block; width: 120px; height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; vertical-align: middle; margin-right: 8px; }
+.bar > span { display: block; height: 100%; background: var(--ok); }
+.bar > span.low { background: var(--warn); } .bar > span.empty { background: var(--bad); }
+.result { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+`;
+
+export const ADMIN_APP_JS = `"use strict";
+(function () {
+  var TOKEN_KEY = "gateway-admin-token";
+  var state = { token: "", overview: null, route: null, timer: null };
+  var $ = function (id) { return document.getElementById(id); };
+
+  function store(value) {
+    try { value ? sessionStorage.setItem(TOKEN_KEY, value) : sessionStorage.removeItem(TOKEN_KEY); } catch (e) {}
+  }
+  function stored() {
+    try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; }
+  }
+
+  function el(tag, text, className) {
+    var node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (className) node.className = className;
+    return node;
+  }
+  function seconds(ms) {
+    if (!ms) return "now";
+    var s = Math.ceil(ms / 1000);
+    return s < 120 ? s + " s" : Math.ceil(s / 60) + " min";
+  }
+  function showError(message) {
+    var box = $("error");
+    box.textContent = message || "";
+    box.hidden = !message;
+  }
+
+  function call(method, path, body) {
+    var init = { method: method, headers: { Authorization: "Bearer " + state.token } };
+    if (body) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(body); }
+    return fetch("/_admin/api" + path, init).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (res.status === 401) { disconnect(); throw new Error("The token was not accepted."); }
+        if (!res.ok) throw new Error(data.message || ("HTTP " + res.status));
+        return data;
+      });
+    });
+  }
+
+  function countedBy(route) {
+    var by = route.limitBy || { type: "auto" };
+    if (by.type === "auto") return "API key, else IP";
+    if (by.type === "ip") return "IP";
+    if (by.type === "header") return "header " + by.header;
+    return "JWT " + by.claim;
+  }
+
+  function renderOverview() {
+    var o = state.overview;
+    $("meta").textContent = "Instance " + o.instance + " \\u00b7 config " + o.config.version +
+      " \\u00b7 Redis " + o.redis + " \\u00b7 " + o.routes.length + " routes";
+    var body = $("routes");
+    body.textContent = "";
+    o.routes.forEach(function (r) {
+      var tr = el("tr", null, "route" + (state.route === r.id ? " selected" : ""));
+      tr.appendChild(el("td")).appendChild(el("code", r.path));
+      tr.appendChild(el("td", r.limit + " / " + r.windowSeconds + " s"));
+      tr.appendChild(el("td", r.algorithm));
+      tr.appendChild(el("td", countedBy(r)));
+      tr.appendChild(el("td")).appendChild(el("span", r.mode, "badge " + r.mode));
+      var tiers = Object.keys(r.tiers).map(function (t) { return t + " " + r.tiers[t].limit + "/" + r.tiers[t].windowSeconds + "s"; });
+      tr.appendChild(el("td", tiers.join(", ") || "none"));
+      tr.addEventListener("click", function () { selectRoute(r.id); });
+      body.appendChild(tr);
+    });
+
+    var keySelect = $("lookup-key");
+    while (keySelect.options.length > 1) keySelect.remove(1);
+    o.apiKeys.forEach(function (k) {
+      var opt = el("option", k.name + " (" + k.tier + ")");
+      opt.value = k.name;
+      keySelect.appendChild(opt);
+    });
+    var tierSelect = $("lookup-tier");
+    tierSelect.textContent = "";
+    o.tiers.forEach(function (t) { var opt = el("option", "tier: " + t); opt.value = t; tierSelect.appendChild(opt); });
+  }
+
+  function budgetCell(c) {
+    var td = el("td");
+    var bar = el("span", null, "bar");
+    var pct = c.limit ? Math.max(0, Math.min(100, (c.remaining / c.limit) * 100)) : 0;
+    var fill = el("span", null, pct === 0 ? "empty" : pct < 25 ? "low" : "");
+    fill.style.width = pct + "%";
+    bar.appendChild(fill);
+    td.appendChild(bar);
+    td.appendChild(document.createTextNode(c.remaining + " of " + c.limit + " left"));
+    return td;
+  }
+
+  function resetButton(target, label) {
+    var button = el("button", "Reset");
+    button.type = "button";
+    button.addEventListener("click", function () {
+      if (!window.confirm("Give " + label + " a full budget on this route now?")) return;
+      button.disabled = true;
+      call("POST", "/routes/" + encodeURIComponent(state.route) + "/reset", target)
+        .then(function (result) { showError(""); renderLookup(result); return loadClients(); })
+        .catch(function (e) { showError(e.message); button.disabled = false; });
+    });
+    return button;
+  }
+
+  function renderLookup(c) {
+    var box = $("lookup-result");
+    box.textContent = "";
+    if (!c) return;
+    var line = el("div", null, "result");
+    line.appendChild(el("strong", c.label));
+    line.appendChild(el("span", "tier " + c.tier, "muted"));
+    var bar = budgetCell(c);
+    while (bar.firstChild) line.appendChild(bar.firstChild);
+    line.appendChild(el("span", c.limited ? "limited, next request allowed in " + seconds(c.retryAfterMs) : c.tracked ? "full again in " + seconds(c.resetMs) : "full budget, no state in Redis", "muted"));
+    if (c.tracked) line.appendChild(resetButton({ tier: c.tier, client: c.client }, c.label));
+    box.appendChild(line);
+  }
+
+  function loadClients() {
+    if (!state.route) return Promise.resolve();
+    var routeId = state.route;
+    return call("GET", "/routes/" + encodeURIComponent(routeId) + "/clients?max=100").then(function (data) {
+      if (state.route !== routeId) return;
+      showError("");
+      var shadow = data.mode === "shadow";
+      $("route-summary").textContent = data.total + " clients with state \\u00b7 " + data.limited +
+        (shadow ? " would be limited (shadow mode: nobody is actually rejected)" : " limited right now");
+      var body = $("clients");
+      body.textContent = "";
+      if (data.clients.length === 0) {
+        var tr = el("tr");
+        var td = el("td", "No client has used this route's budget yet.", "muted");
+        td.colSpan = 5;
+        tr.appendChild(td);
+        body.appendChild(tr);
+      }
+      data.clients.forEach(function (c) {
+        var tr = el("tr");
+        var who = el("td");
+        who.appendChild(el("div", c.label));
+        if (c.limited) who.appendChild(el("span", shadow ? "would be limited" : "limited", "badge limited"));
+        tr.appendChild(who);
+        tr.appendChild(el("td", c.tier));
+        tr.appendChild(budgetCell(c));
+        tr.appendChild(el("td", seconds(c.resetMs)));
+        tr.appendChild(el("td")).appendChild(resetButton({ tier: c.tier, client: c.client }, c.label));
+        body.appendChild(tr);
+      });
+      $("clients-note").textContent = data.truncated
+        ? "Showing results from the first " + data.scannedKeys + " Redis keys only. Use the lookup above for a specific client."
+        : "";
+    }).catch(function (e) { showError(e.message); });
+  }
+
+  function selectRoute(id) {
+    state.route = id;
+    $("route-panel").hidden = false;
+    $("route-title").textContent = "Route " + id;
+    renderLookup(null);
+    renderOverview();
+    loadClients();
+  }
+
+  function tick() {
+    if ($("auto").checked && state.route && !document.hidden) loadClients();
+  }
+
+  function connect(token) {
+    state.token = token;
+    return call("GET", "/overview").then(function (overview) {
+      store(token);
+      state.overview = overview;
+      $("login").hidden = true;
+      $("app").hidden = false;
+      showError("");
+      renderOverview();
+      if (overview.routes.length && !state.route) selectRoute(overview.routes[0].id);
+      if (!state.timer) state.timer = setInterval(tick, 3000);
+    });
+  }
+
+  function disconnect() {
+    store("");
+    state.token = "";
+    state.route = null;
+    if (state.timer) { clearInterval(state.timer); state.timer = null; }
+    $("app").hidden = true;
+    $("login").hidden = false;
+    $("meta").textContent = "Not connected";
+  }
+
+  $("login-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    connect($("token").value.trim()).catch(function (e) { showError(e.message); });
+  });
+  $("logout").addEventListener("click", disconnect);
+  $("lookup-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var key = $("lookup-key").value;
+    var params = key
+      ? "apiKey=" + encodeURIComponent(key)
+      : "tier=" + encodeURIComponent($("lookup-tier").value) + "&client=" + encodeURIComponent($("lookup-client").value.trim());
+    call("GET", "/routes/" + encodeURIComponent(state.route) + "/budget?" + params)
+      .then(function (c) { showError(""); renderLookup(c); })
+      .catch(function (e) { showError(e.message); });
+  });
+
+  var saved = stored();
+  if (saved) connect(saved).catch(function () { disconnect(); });
+})();
+`;

@@ -24,6 +24,7 @@ const app = createGateway({
   isRedisReady,
   redisStatus: () => redis.status,
   isShuttingDown: () => shuttingDown,
+  adminToken: env.adminToken,
 });
 
 for (const warning of config.warnings) console.warn(`[config] warning: ${warning}`);
@@ -58,6 +59,9 @@ server.listen(env.port, () => {
       (config.apiKeys.length ? `\nAPI keys loaded: ${config.apiKeys.length}` : "") +
       (config.jwt?.jwks
         ? `\nJWT signing keys from ${config.jwt.jwks.description} (cached ${config.jwt.summary.jwksCacheSeconds}s, see /health)`
+        : "") +
+      (env.adminToken
+        ? `\nAdmin console: http://localhost:${env.port}/_admin (token from ADMIN_TOKEN)`
         : "") +
       (reloader
         ? `\nLive reload: send SIGHUP to pid ${process.pid}` +

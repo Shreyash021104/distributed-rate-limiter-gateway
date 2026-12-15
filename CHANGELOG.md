@@ -7,6 +7,27 @@ the first version intended to be tagged (see COMPANY.md, "Open decisions").
 
 ## [Unreleased]
 
+## [1.4.0]
+
+### Added
+- Operator console at `/_admin`, on when `ADMIN_TOKEN` (32+ bytes) is set: the
+  routes as enforced, every client with state on a route sorted most limited
+  first, lookup of one client by API key name, IP, header value or token
+  subject, and a Reset button that gives a client a full budget on every
+  replica. Shadow routes show "would be limited".
+- Admin API behind `Authorization: Bearer <ADMIN_TOKEN>`:
+  `GET /_admin/api/overview`, `GET /_admin/api/routes/:id/clients`,
+  `GET /_admin/api/routes/:id/budget`, `POST /_admin/api/routes/:id/reset`.
+  Reading a budget never spends it; listing uses `SCAN` capped at 5,000 keys.
+- `gateway_admin_requests_total{action,result}` metric; an audit log line per reset.
+- Limiters can be inspected without consuming: `peekMany`, `reset`, `scan`.
+
+### Changed
+- API keys are stored in Redis as their SHA-256 (`key:<sha256>`), not as the
+  raw key. Raw keys were visible to anyone who could run `SCAN` or `MONITOR`.
+  Counters for API-key clients restart once on upgrade.
+- `/_admin` is a reserved path: a route under it is refused at boot.
+
 ## [1.3.0]
 
 ### Added

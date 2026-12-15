@@ -337,6 +337,63 @@ above 1,000, with the measured cost: about 145 bytes of Redis per request in
 the window, per client (a limit of 5,000 is about 708 KB per active client),
 against a flat 152 bytes for a token bucket.
 
+## See who is being limited, and unblock them
+
+The question every rate limiter gets from support: "customer X says they are
+being throttled. Are they? Can you unblock them?" Set `ADMIN_TOKEN` (32 bytes
+or more, e.g. `openssl rand -hex 32`) and open `/_admin` on any replica.
+`docker compose up` sets a demo token, so http://localhost:8080/_admin works
+straight away with `demo-only-admin-token-change-me-0123456789`.
+
+<p align="center">
+  <img src="docs/admin-console.png" alt="Gateway console: routes table, a lookup of the demo pro customer showing 95 of 100 left, and the clients on /api/search sorted with the limited one first" width="100%" />
+  <br>
+  <em>Screenshot of the real console, taken after the curl session below.</em>
+</p>
+
+- **Routes as enforced**: limits, tiers, algorithm, what each route counts by,
+  shadow or enforce, and the config version (it follows live reloads).
+- **Clients most limited first**: everyone with state in Redis on a route, with
+  their remaining budget and when it is full again. API keys show their name
+  from the config, never the key. A shadow route says "would be limited".
+- **Look one client up** by API key name, IP, header value or token subject.
+  Reading a budget never spends any of it.
+- **Reset** gives a client a full budget at once. Counters live in Redis, so the
+  reset applies on every replica. Each reset is written to the log.
+
+The same thing as an API (every call needs `Authorization: Bearer $ADMIN_TOKEN`):
+
+```
+$ curl -s localhost:8090/_admin/api/overview
+{"error":"Unauthorized","message":"Send Authorization: Bearer <ADMIN_TOKEN>"}
+$ curl -s localhost:8090/_admin/api/routes/search/clients -H "Authorization: Bearer $ADMIN_TOKEN"
+{"route":"search","mode":"enforce","total":3,"limited":1,"clients":[
+  {"tier":"default","client":"key:c786432f...","label":"unlisted API key c786432f","limit":5,"remaining":0,"retryAfterMs":59780,"limited":true,...},
+  {"tier":"default","client":"ip:127.0.0.1","label":"IP 127.0.0.1","limit":5,"remaining":2,...},
+  {"tier":"pro","client":"key:de456227...","label":"API key \"demo pro customer\"","limit":100,"remaining":88,...}],...}
+$ curl -s -X POST localhost:8090/_admin/api/routes/search/reset -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" -d '{"apiKey":"demo pro customer"}'
+{"reset":true,"route":"search","tier":"pro","label":"API key \"demo pro customer\"","limit":100,"remaining":100,...}
+```
+
+| Endpoint | What it does |
+|---|---|
+| `GET /_admin/api/overview` | Effective routes, API key names and tiers (hash prefix only), JWT summary, config version |
+| `GET /_admin/api/routes/:id/clients?max=50` | Clients with state, most limited first. Scans at most 5,000 Redis keys with `SCAN`, never `KEYS` |
+| `GET /_admin/api/routes/:id/budget?apiKey=<name>` or `?tier=<tier>&client=ip:1.2.3.4` | One client's budget, without spending it |
+| `POST /_admin/api/routes/:id/reset` with `{"apiKey": "<name>"}` or `{"tier": "...", "client": "..."}` | Full budget for that client now |
+
+Safety: with no `ADMIN_TOKEN` the console does not exist (`/_admin` is a 404).
+The token is compared in constant time and is never put in a cookie, so other
+sites cannot make a browser use it. The page runs under a strict
+Content-Security-Policy with no inline script and cannot be framed. Wrong tokens
+are counted in `gateway_admin_requests_total{result="unauthorized"}`; alert on
+it. Put `/_admin` behind your VPN or load balancer rules as well if you can.
+
+Since 1.4.0 the gateway stores the SHA-256 of an API key in Redis, not the key
+itself, so `redis-cli --scan` no longer shows customers' keys. Counters for
+API-key clients start fresh once when you upgrade.
+
 ## The problem
 
 Every rate limiter tutorial shows you a single in-memory counter: a request comes in,

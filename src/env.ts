@@ -85,6 +85,29 @@ function trustProxySetting(): boolean | number {
   return hops;
 }
 
+// Bearer token for the admin console and API at /_admin. Unset (the
+// default): the console does not exist and /_admin is an ordinary 404. The
+// length floor matches the JWT HMAC secret's: the token is the only thing
+// between the internet and "reset anyone's budget", so it has to be a
+// random secret, not a password someone can guess.
+export const MIN_ADMIN_TOKEN_BYTES = 32;
+
+export function adminTokenProblem(token: string): string | undefined {
+  if (Buffer.byteLength(token, "utf-8") < MIN_ADMIN_TOKEN_BYTES) {
+    return `ADMIN_TOKEN must be at least ${MIN_ADMIN_TOKEN_BYTES} bytes (generate one with: openssl rand -hex 32)`;
+  }
+  if (/\s/.test(token)) return "ADMIN_TOKEN must not contain whitespace";
+  return undefined;
+}
+
+function adminToken(): string {
+  const raw = process.env.ADMIN_TOKEN ?? "";
+  if (raw === "") return "";
+  const problem = adminTokenProblem(raw);
+  if (problem) problems.push(problem);
+  return problem ? "" : raw;
+}
+
 const parsed = {
   port: num("PORT", 8080, { min: 1, max: 65535 }),
   redisUrl: url("REDIS_URL", "redis://localhost:6379", ["redis", "rediss"]),
@@ -136,6 +159,9 @@ const parsed = {
   gatewayConfigWatchIntervalMs: num("GATEWAY_CONFIG_WATCH_INTERVAL_MS", 2000, { min: 250 }),
 
   instanceId: required("INSTANCE_ID", `instance-${process.pid}`),
+
+  // Empty when the admin console is off.
+  adminToken: adminToken(),
 };
 
 if (problems.length > 0) {

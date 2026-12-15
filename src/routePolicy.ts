@@ -30,6 +30,12 @@ export interface RoutePolicy {
   readonly limitBy?: LimitBy;
   /** 401 instead of falling back to IP when the limitBy identity is missing. */
   readonly requireIdentity?: boolean;
+  /**
+   * Every limiter this route can use, by tier name ("default" is the route's
+   * own limit). Read by the admin console to look budgets up per tier; the
+   * request path never touches it.
+   */
+  readonly tierLimiters?: ReadonlyMap<string, Limiter>;
   /** Verifier and tier mapping for limitBy jwt. */
   readonly jwt?: {
     verifier: JwtVerifier;

@@ -2,7 +2,9 @@ import type { Redis } from "ioredis";
 import { randomUUID } from "node:crypto";
 import { redis } from "../redis.js";
 import { registerScript } from "./registerScript.js";
-import type { Limiter, LimitResult } from "./types.js";
+import { scanKeys, type ScanResult } from "./scan.js";
+import { globEscape, type BudgetSnapshot, type InspectableLimiter } from "./types.js";
+import type { LimitResult } from "./types.js";
 
 declare module "ioredis" {
   interface RedisCommander<Context> {
@@ -21,7 +23,7 @@ export interface SlidingWindowOptions {
   windowMs: number;
 }
 
-export class SlidingWindowLimiter implements Limiter {
+export class SlidingWindowLimiter implements InspectableLimiter {
   readonly algorithm = "sliding-window" as const;
   readonly limit: number;
 
@@ -54,5 +56,55 @@ export class SlidingWindowLimiter implements Limiter {
       retryAfterMs,
       resetMs,
     };
+  }
+
+  /**
+   * Counts the log entries still inside the window, as slidingWindowLog.lua
+   * would after evicting old ones, without evicting or adding anything.
+   */
+  async peekMany(keys: string[]): Promise<BudgetSnapshot[]> {
+    if (keys.length === 0) return [];
+    const now = Date.now();
+    const { limit, windowMs } = this.options;
+    const floor = `(${now - windowMs}`;
+    const pipeline = this.client.pipeline();
+    for (const key of keys) {
+      pipeline.zcount(`sw:${key}`, floor, "+inf");
+      pipeline.zrangebyscore(`sw:${key}`, floor, "+inf", "WITHSCORES", "LIMIT", 0, 1);
+      pipeline.zrevrangebyscore(`sw:${key}`, "+inf", floor, "WITHSCORES", "LIMIT", 0, 1);
+    }
+    const replies = (await pipeline.exec()) ?? [];
+    for (const [err] of replies) if (err) throw err;
+    return keys.map((_key, i) => {
+      const count = Number(replies[i * 3]![1]);
+      const oldest = replies[i * 3 + 1]![1] as string[];
+      const newest = replies[i * 3 + 2]![1] as string[];
+      if (count === 0) return { limit, remaining: limit, retryAfterMs: 0, resetMs: 0, tracked: false };
+      const until = (scores: string[]) => Math.max(0, Number(scores[1]) + windowMs - now);
+      return {
+        limit,
+        remaining: Math.max(0, limit - count),
+        // A slot frees when the oldest entry ages out, the full budget when the newest does.
+        retryAfterMs: count < limit ? 0 : until(oldest),
+        resetMs: until(newest),
+        tracked: true,
+      };
+    });
+  }
+
+  async reset(key: string): Promise<number> {
+    return this.client.del(`sw:${key}`);
+  }
+
+  scan(prefix: string, maxKeys: number): Promise<ScanResult> {
+    return scanKeys(this.client, this.scanPattern(prefix), maxKeys);
+  }
+
+  scanPattern(prefix: string): string {
+    return `sw:${globEscape(prefix)}*`;
+  }
+
+  logicalKey(redisKey: string): string | undefined {
+    return redisKey.startsWith("sw:") ? redisKey.slice(3) : undefined;
   }
 }

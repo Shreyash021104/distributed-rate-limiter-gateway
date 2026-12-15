@@ -126,3 +126,15 @@ export const jwksKeys = new client.Gauge({
   help: "Signing keys in the most recently fetched JWKS",
   registers: [registry],
 });
+
+/**
+ * Calls to the admin API at /_admin/api, by action (overview, clients,
+ * budget, reset) and result (ok, unauthorized, invalid, error). Alert on any
+ * "unauthorized": nobody but an operator should even know the path.
+ */
+export const adminRequestsTotal = new client.Counter({
+  name: "gateway_admin_requests_total",
+  help: "Admin API calls, by action and result",
+  labelNames: ["action", "result"] as const,
+  registers: [registry],
+});

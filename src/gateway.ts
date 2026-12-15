@@ -7,7 +7,8 @@ import { configVersion, type GatewayConfig, type RouteConfig } from "./config.js
 export { configVersion } from "./config.js";
 import { configInfo, registry, upstreamErrorsTotal } from "./metrics.js";
 import { rateLimitMiddleware } from "./rateLimitMiddleware.js";
-import { ApiKeyIndex, buildRoutePolicy } from "./policy.js";
+import { ApiKeyIndex, buildRoutePolicy, type RoutePolicy } from "./policy.js";
+import { ADMIN_PREFIX, createAdminRouter } from "./admin.js";
 
 export interface GatewayOptions {
   config: GatewayConfig;
@@ -21,6 +22,8 @@ export interface GatewayOptions {
   redisStatus: () => string;
   /** Whether a shutdown has started, for /ready. */
   isShuttingDown: () => boolean;
+  /** Bearer token for the admin console at /_admin. Absent or empty: no console. */
+  adminToken?: string;
 }
 
 /** The gateway app plus the handle that swaps its route policy at runtime. */
@@ -49,9 +52,11 @@ export function createGateway(options: GatewayOptions): Gateway {
   // the old Router keeps running inside it (its limiters, its proxy) until
   // it finishes; nothing about it is mutated underneath it. That is what
   // makes a reload safe to do under load without draining anything.
+  const initial = buildRouter(options.config, options);
   let live = {
     config: options.config,
-    router: buildRouter(options.config, options),
+    router: initial.router,
+    policies: initial.policies,
     version: configVersion(options.config),
     loadedAt: new Date(),
   };
@@ -62,12 +67,12 @@ export function createGateway(options: GatewayOptions): Gateway {
   app.applyConfig = (config: GatewayConfig) => {
     // Built completely before it is published: if anything here throws, the
     // old policy is untouched and still serving.
-    const router = buildRouter(config, options);
+    const { router, policies } = buildRouter(config, options);
     // A reload that keeps the same JWKS source keeps its cached keys, so
     // editing a rate limit never makes the next token wait on the IdP.
     config.jwt?.jwks?.adoptFrom(live.config.jwt?.jwks);
     prefetchKeys(config);
-    live = { config, router, version: configVersion(config), loadedAt: new Date() };
+    live = { config, router, policies, version: configVersion(config), loadedAt: new Date() };
     configInfo.reset();
     configInfo.set({ version: live.version }, 1);
   };
@@ -120,6 +125,22 @@ export function createGateway(options: GatewayOptions): Gateway {
     res.send(await registry.metrics());
   });
 
+  // The operator console, only when a token is configured. Mounted before
+  // the route table, and /_admin is a reserved path in the config, so no
+  // route can shadow it. It reads `live` per call, so a reload shows up in
+  // the console immediately.
+  if (options.adminToken) {
+    app.use(
+      ADMIN_PREFIX,
+      createAdminRouter({
+        token: options.adminToken,
+        instanceId,
+        redisStatus: options.redisStatus,
+        view: () => live,
+      })
+    );
+  }
+
   // Read `live` per request, not once: this is the line that makes a reload
   // visible to the next request.
   app.use((req, res, next) => live.router(req, res, next));
@@ -142,8 +163,12 @@ function prefetchKeys(config: GatewayConfig): void {
  * One complete route table: rate limiter and proxy per route, plus the JSON
  * 404. Limiters are built here, once per config, never per request.
  */
-function buildRouter(config: GatewayConfig, options: GatewayOptions): Router {
+function buildRouter(
+  config: GatewayConfig,
+  options: GatewayOptions
+): { router: Router; policies: Map<string, RoutePolicy> } {
   const router = express.Router();
+  const policies = new Map<string, RoutePolicy>();
   const keys = new ApiKeyIndex(config.apiKeys);
 
   // Longest prefix first, so "/api/search" wins over "/api" no matter what
@@ -151,9 +176,11 @@ function buildRouter(config: GatewayConfig, options: GatewayOptions): Router {
   // segment boundaries, so "/api" never captures "/apis".
   const ordered = [...config.routes].sort((a, b) => b.path.length - a.path.length);
   for (const route of ordered) {
+    const policy = buildRoutePolicy(route, keys, options.redis, config.jwt);
+    policies.set(route.id, policy);
     router.use(
       route.path,
-      rateLimitMiddleware(buildRoutePolicy(route, keys, options.redis, config.jwt)),
+      rateLimitMiddleware(policy),
       proxyFor(route, options.upstreamTimeoutMs)
     );
   }
@@ -163,7 +190,7 @@ function buildRouter(config: GatewayConfig, options: GatewayOptions): Router {
   router.use((req, res) => {
     res.status(404).json({ error: "Not Found", message: `No route configured for ${req.path}` });
   });
-  return router;
+  return { router, policies };
 }
 
 function proxyFor(route: RouteConfig, upstreamTimeoutMs: number) {
