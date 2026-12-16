@@ -23,6 +23,7 @@ import { TokenBucketLimiter } from "../src/limiters/tokenBucket.js";
 import { SlidingWindowLimiter } from "../src/limiters/slidingWindow.js";
 import { FixedWindowLimiter } from "../src/limiters/fixedWindow.js";
 import type { InspectableLimiter } from "../src/limiters/types.js";
+import { OverrideStore } from "../src/overrides.js";
 
 const raw = process.env.REDIS_CLUSTER_NODES;
 if (!raw) {
@@ -220,5 +221,57 @@ describe("the gateway and admin console on Redis Cluster", () => {
     assert.equal(reset.status, 200);
     assert.equal(((await reset.json()) as { remaining: number }).remaining, 4);
     assert.equal((await fetch(`${a}/orders/x`, { headers: { "X-API-Key": KEY } })).status, 200);
+  });
+});
+
+describe("temporary overrides on Redis Cluster", () => {
+  it("reach a replica on another cluster connection by pub/sub, and apply there", async () => {
+    const upstream = express();
+    upstream.use((_req, res) => res.json({ ok: true }));
+    const upstreamUrl = await listen(upstream);
+    const second = new Cluster(setting.nodes, { enableAutoPipelining: true, redisOptions: { maxRetriesPerRequest: 1 } });
+    await new Promise<void>((resolve) => (second.status === "ready" ? resolve() : second.once("ready", () => resolve())));
+    const hash = `gw:overrides:cluster:${run}`;
+    const storeA = new OverrideStore(cluster, { key: hash, reconcileMs: 3_600_000 });
+    const storeB = new OverrideStore(second, { key: hash, reconcileMs: 3_600_000 });
+    await Promise.all([storeA.start(), storeB.start()]);
+    const route = `ovr-${run}`;
+    const make = (client: Cluster, overrides: OverrideStore) =>
+      createGateway({
+        config: parseConfig(
+          { routes: [{ id: route, path: "/o", algorithm: "token-bucket", limit: 2, upstream: upstreamUrl }] },
+          { upstream: upstreamUrl, limit: 2, windowSeconds: 600 }
+        ),
+        instanceId: "cluster-override",
+        trustProxy: false,
+        upstreamTimeoutMs: 2000,
+        redis: client,
+        isRedisReady: () => true,
+        redisStatus: () => "ready (cluster)",
+        isShuttingDown: () => false,
+        adminToken: TOKEN,
+        overrides,
+      });
+    try {
+      const [a, b] = [await listen(make(cluster, storeA)), await listen(make(second, storeB))];
+      const put = await fetch(`${a}/_admin/api/routes/${route}/overrides`, {
+        method: "PUT",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ client: "ip:127.0.0.1", limit: 5, durationSeconds: 120, resetBudget: true }),
+      });
+      assert.equal(put.status, 200, await put.clone().text());
+      const start = Date.now();
+      while (storeB.get(`${route}:default:ip:127.0.0.1`) === undefined) {
+        assert.ok(Date.now() - start < 2000, "replica B never saw the override");
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const codes: number[] = [];
+      for (let i = 0; i < 6; i++) codes.push((await fetch(`${i % 2 ? a : b}/o/x`)).status);
+      assert.deepEqual(codes, [200, 200, 200, 200, 200, 429], "limit 5 across both replicas, keys on any master");
+    } finally {
+      await Promise.all([storeA.stop(), storeB.stop()]);
+      await cluster.del(hash);
+      second.disconnect();
+    }
   });
 });
