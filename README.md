@@ -275,6 +275,13 @@ were pointed to the OpenID Connect plugin in Kong's commercial edition.
 Envoy's `jwt_authn` filter fetches `remote_jwks`, but its docs say OpenID
 Connect discovery is not supported ([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/jwt_authn_filter)).
 
+On Redis Cluster: envoyproxy/ratelimit has a `REDIS_TYPE=cluster` setting
+([README](https://github.com/envoyproxy/ratelimit)), and express-rate-limit's
+Redis store added a separate `sendCommandCluster` option for node-redis
+clusters ([rate-limit-redis PR #223](https://github.com/express-rate-limit/rate-limit-redis/pull/223)).
+Here it is one environment variable, and CI runs the limits and the admin
+console against a real 3-master cluster.
+
 ## Change limits live, and try them in shadow first
 
 Two things make a rate limit scary to change on a real API: a restart of every
@@ -393,6 +400,62 @@ it. Put `/_admin` behind your VPN or load balancer rules as well if you can.
 Since 1.4.0 the gateway stores the SHA-256 of an API key in Redis, not the key
 itself, so `redis-cli --scan` no longer shows customers' keys. Counters for
 API-key clients start fresh once when you upgrade.
+
+## Run it on Redis Cluster (ElastiCache, Memorystore, your own)
+
+Managed Redis often comes in cluster mode, where keys are spread over several
+masters by hash slot. Give the gateway the cluster's seed nodes (or its
+configuration endpoint) and it uses a cluster client:
+
+```bash
+REDIS_CLUSTER_NODES=10.0.0.11:6379,10.0.0.12:6379,10.0.0.13:6379 npm start
+# TLS and a password, e.g. ElastiCache with cluster mode and in-transit encryption on:
+REDIS_CLUSTER_NODES=rediss://default:$REDIS_PASSWORD@clustercfg.my-cluster.xxxxxx.cache.amazonaws.com:6379 npm start
+```
+
+Try it locally with a throwaway 3-master cluster (local `redis-server`, or Docker):
+
+```
+$ sh scripts/start-redis-cluster.sh
+Redis Cluster ready: REDIS_CLUSTER_NODES=127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+$ REDIS_CLUSTER_NODES=127.0.0.1:7000 npm run dev
+[redis] connected to Redis Cluster (3 masters) via redis cluster seeds 127.0.0.1:7000
+$ curl -s localhost:8080/ready
+{"ready":true,"instance":"local","redis":"ready (cluster, 3 masters)","enforcing":true,"draining":false}
+```
+
+What works the same on a cluster: every algorithm (each Lua script touches one
+key, so one slot), tiers, per-user limits, shadow mode, and the `/_admin`
+console. The console's reads are grouped per master instead of one pipeline
+(a pipeline or `MGET` across slots is refused on a cluster), and listing
+clients walks every master with `SCAN`, still capped at 5,000 keys in total.
+
+**Why this matters: the old failure was silent.** Before 1.5.0, pointing
+`REDIS_URL` at one node of a cluster connected fine and `/ready` said 200, but
+every key owned by another node got `MOVED` back, and the limiter failed open
+on it. On a local 3-master cluster, 4 of 6 API keys were never limited. Now a
+gateway whose `REDIS_URL` is a cluster node logs why and reports not ready:
+
+```
+[redis] REDIS_URL points at a Redis Cluster node. Requests for keys on other nodes would fail with MOVED and be let through unlimited. Set REDIS_CLUSTER_NODES to the cluster's nodes (or its configuration endpoint) instead. Until then this instance reports not ready.
+$ curl -s localhost:8080/ready
+{"ready":false,...,"redis":"misconfigured: REDIS_URL is a cluster node, set REDIS_CLUSTER_NODES","enforcing":false,...}
+```
+
+When a master dies, its clients fail open fast (or are rejected on fail-closed
+routes), the same as a standalone outage. Measured locally with one of 3
+masters killed and no replicas: about 165 ms per affected request, then about
+165 ms for every request once Redis declared the whole cluster down (its
+default when slots are uncovered). Run replicas in production so a failover
+replaces the master instead.
+
+Settings: `REDIS_CLUSTER_NODES` takes `host:port` or `redis://` / `rediss://`
+URLs, comma separated; all must agree on TLS and credentials, and only
+database 0 exists in a cluster. With `rediss://` the gateway skips its own DNS
+lookup so certificates are checked against the hostname, the fix the
+[ioredis README](https://github.com/redis/ioredis#special-note-aws-elasticache-clusters-with-tls)
+gives for ElastiCache with TLS. Logs never print the password (`REDIS_URL`
+passwords used to appear in the "connected" line; that is fixed too).
 
 ## The problem
 
@@ -623,7 +686,7 @@ keep-alive socket doesn't delay exit on Node 22. Left alone rather than "fixed."
 
 ## Verifying it yourself
 
-125 tests run on every push. The limiter tests cover each algorithm's boundaries, plus an atomicity
+180 tests run on every push (164 against one Redis, 16 against a real 3-master Redis Cluster). The limiter tests cover each algorithm's boundaries, plus an atomicity
 test that fires 50 simultaneous checks at one key and asserts exactly `limit` get
 through (a read-decide-write implementation passes every sequential test and fails that
 one). They run against a real Redis rather than a mock, because the logic under test
@@ -646,6 +709,14 @@ npm run test:hot-reload        # SIGHUPs a real gateway 3 times under load: 0 fa
 npm run test:jwks              # local IdP via OIDC discovery: key rotation, fake kids, IdP down = 503
 ```
 
+And on a real Redis Cluster (start one with `sh scripts/start-redis-cluster.sh`):
+
+```bash
+export REDIS_CLUSTER_NODES=127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+npm run test:cluster           # all three limiters, cross-slot reads, SCAN on every master, console, guard
+npm run test:cluster-gateway   # 2 real gateways, 12 clients x 3 algorithms: exactly the limit each, 0 failed open
+```
+
 And the k6 load test, which needs a gateway actually running first:
 
 ```bash
@@ -660,7 +731,8 @@ rejected, 0% failure rate** (every response was a valid 200 or 429 — the 429s 
 rate limiter working, not the gateway breaking), client-observed p95 4.5ms. The
 server-side split behind that number is in decision #4 above.
 
-Everything here runs in CI on every push, against a real Redis service container.
+Everything here runs in CI on every push, against a real Redis service container and a
+3-master Redis Cluster started in the same job.
 
 ## Running locally
 
@@ -710,12 +782,11 @@ maximum even when it was a millisecond from a free slot.
   rejecting a spike, not which upstream call chain triggered it. Wiring in
   OpenTelemetry (same pattern as the event-driven order system project) would close
   that gap.
-- **Single Redis instance is a single point of failure.** At real scale this needs
-  Redis Cluster or a managed equivalent (ElastiCache, Upstash) with the gateway's
-  Lua scripts confirmed to work against a clustered keyspace (cross-slot operations
-  need care — each of these scripts only ever touches one key, which keeps them
-  cluster-safe as written, but that constraint would need to stay enforced
-  deliberately as the scripts evolve).
+- **Cluster failover is tested only by hand.** Redis Cluster is supported and
+  proven in CI (limits, console, misconfiguration guard on a real 3-master
+  cluster), but master failover with replicas has only been measured locally
+  without replicas. Each Lua script must keep touching exactly one key to
+  stay cluster-safe; `test:cluster` would catch a script that stops doing so.
 
 ## Deployment
 
