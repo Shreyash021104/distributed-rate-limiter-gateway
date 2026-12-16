@@ -1,4 +1,4 @@
-import type { Redis } from "ioredis";
+import { readBatch, type Command, type RedisClient } from "../redisCluster.js";
 import { randomUUID } from "node:crypto";
 import { redis } from "../redis.js";
 import { registerScript } from "./registerScript.js";
@@ -29,7 +29,7 @@ export class SlidingWindowLimiter implements InspectableLimiter {
 
   constructor(
     private readonly options: SlidingWindowOptions,
-    private readonly client: Redis = redis
+    private readonly client: RedisClient = redis
   ) {
     this.limit = options.limit;
     registerScript(this.client, "slidingWindowLog", "slidingWindowLog.lua", 1);
@@ -67,18 +67,18 @@ export class SlidingWindowLimiter implements InspectableLimiter {
     const now = Date.now();
     const { limit, windowMs } = this.options;
     const floor = `(${now - windowMs}`;
-    const pipeline = this.client.pipeline();
-    for (const key of keys) {
-      pipeline.zcount(`sw:${key}`, floor, "+inf");
-      pipeline.zrangebyscore(`sw:${key}`, floor, "+inf", "WITHSCORES", "LIMIT", 0, 1);
-      pipeline.zrevrangebyscore(`sw:${key}`, "+inf", floor, "WITHSCORES", "LIMIT", 0, 1);
-    }
-    const replies = (await pipeline.exec()) ?? [];
-    for (const [err] of replies) if (err) throw err;
+    const replies = await readBatch(
+      this.client,
+      keys.flatMap((key): Command[] => [
+        ["zcount", `sw:${key}`, floor, "+inf"],
+        ["zrangebyscore", `sw:${key}`, floor, "+inf", "WITHSCORES", "LIMIT", 0, 1],
+        ["zrevrangebyscore", `sw:${key}`, "+inf", floor, "WITHSCORES", "LIMIT", 0, 1],
+      ])
+    );
     return keys.map((_key, i) => {
-      const count = Number(replies[i * 3]![1]);
-      const oldest = replies[i * 3 + 1]![1] as string[];
-      const newest = replies[i * 3 + 2]![1] as string[];
+      const count = Number(replies[i * 3]);
+      const oldest = replies[i * 3 + 1] as string[];
+      const newest = replies[i * 3 + 2] as string[];
       if (count === 0) return { limit, remaining: limit, retryAfterMs: 0, resetMs: 0, tracked: false };
       const until = (scores: string[]) => Math.max(0, Number(scores[1]) + windowMs - now);
       return {

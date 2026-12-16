@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import type { Redis } from "ioredis";
+import type { RedisClient } from "../redisCluster.js";
 
 // Lua files live in src/scripts at dev time (run via tsx) and get copied to
 // dist/scripts at build time (see Dockerfile) so this same relative lookup
@@ -17,7 +17,7 @@ function loadScript(filename: string): string {
 // singleton. Registering against whichever client the limiter was handed
 // makes the injection point real, which is what lets the tests drive these
 // against their own connection.
-const registered = new WeakMap<Redis, Set<string>>();
+const registered = new WeakMap<RedisClient, Set<string>>();
 
 /**
  * Attach a Lua script to a Redis client as a custom command. ioredis's
@@ -26,7 +26,7 @@ const registered = new WeakMap<Redis, Set<string>>();
  * NOSCRIPT, which happens after a Redis restart or SCRIPT FLUSH.
  */
 export function registerScript(
-  client: Redis,
+  client: RedisClient,
   commandName: string,
   filename: string,
   numberOfKeys: number

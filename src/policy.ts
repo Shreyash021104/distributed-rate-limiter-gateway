@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Redis } from "ioredis";
+import type { RedisClient } from "./redisCluster.js";
 import type { ApiKeyEntry, JwtSettings, RouteConfig } from "./config.js";
 import type { Algorithm, Limiter } from "./limiters/types.js";
 import { DEFAULT_TIER, type RoutePolicy } from "./routePolicy.js";
@@ -42,7 +42,7 @@ export function createLimiter(
   algorithm: Algorithm,
   limit: number,
   windowSeconds: number,
-  client?: Redis
+  client?: RedisClient
 ): Limiter {
   switch (algorithm) {
     case "token-bucket":
@@ -62,7 +62,7 @@ export function createLimiter(
 export function buildRoutePolicy(
   route: RouteConfig,
   keys: ApiKeyIndex,
-  client?: Redis,
+  client?: RedisClient,
   jwt?: JwtSettings
 ): RoutePolicy {
   const base = createLimiter(route.algorithm, route.limit, route.windowSeconds, client);

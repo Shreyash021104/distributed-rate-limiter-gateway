@@ -3,7 +3,7 @@ import { env } from "./env.js";
 import { demoConfig, loadConfigFile } from "./config.js";
 import { createGateway, describeRoutes } from "./gateway.js";
 import { createConfigReloader } from "./configReload.js";
-import { redis, isRedisReady, closeRedis } from "./redis.js";
+import { isRedisReady, closeRedis, redisStatus } from "./redis.js";
 
 // Set as soon as a shutdown signal arrives so /ready can report it before
 // the server stops accepting connections.
@@ -22,7 +22,7 @@ const app = createGateway({
   trustProxy: env.trustProxy,
   upstreamTimeoutMs: env.upstreamTimeoutMs,
   isRedisReady,
-  redisStatus: () => redis.status,
+  redisStatus,
   isShuttingDown: () => shuttingDown,
   adminToken: env.adminToken,
 });

@@ -1,4 +1,4 @@
-import type { Redis } from "ioredis";
+import { readBatch, type RedisClient } from "../redisCluster.js";
 import { redis } from "../redis.js";
 import { registerScript } from "./registerScript.js";
 import { scanKeys, type ScanResult } from "./scan.js";
@@ -27,7 +27,7 @@ export class TokenBucketLimiter implements InspectableLimiter {
 
   constructor(
     private readonly options: TokenBucketOptions,
-    private readonly client: Redis = redis
+    private readonly client: RedisClient = redis
   ) {
     this.limit = options.capacity;
     registerScript(this.client, "tokenBucket", "tokenBucket.lua", 1);
@@ -57,13 +57,13 @@ export class TokenBucketLimiter implements InspectableLimiter {
    */
   async peekMany(keys: string[]): Promise<BudgetSnapshot[]> {
     if (keys.length === 0) return [];
-    const pipeline = this.client.pipeline();
-    for (const key of keys) pipeline.hmget(`tb:${key}`, "tokens", "ts");
-    const replies = (await pipeline.exec()) ?? [];
+    const replies = await readBatch(
+      this.client,
+      keys.map((key) => ["hmget", `tb:${key}`, "tokens", "ts"])
+    );
     const now = Date.now();
     const { capacity, refillRatePerSecond: rate } = this.options;
-    return replies.map(([err, value]) => {
-      if (err) throw err;
+    return replies.map((value) => {
       const [rawTokens, rawTs] = value as [string | null, string | null];
       if (rawTokens === null || rawTs === null) {
         return { limit: capacity, remaining: capacity, retryAfterMs: 0, resetMs: 0, tracked: false };
