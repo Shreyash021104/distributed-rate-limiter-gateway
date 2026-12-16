@@ -390,6 +390,76 @@ $ curl -s -X POST localhost:8090/_admin/api/routes/search/reset -H "Authorizatio
 | `GET /_admin/api/routes/:id/budget?apiKey=<name>` or `?tier=<tier>&client=ip:1.2.3.4` | One client's budget, without spending it |
 | `POST /_admin/api/routes/:id/reset` with `{"apiKey": "<name>"}` or `{"tier": "...", "client": "..."}` | Full budget for that client now |
 
+### Temporary overrides: raise a limit, or block a client, until a set time
+
+The other two support answers: "acme is running a one-off backfill, give them
+10x for a day" and "something is hammering /api/search, stop it for an hour".
+Both used to mean editing the config file, and a limit raised for one incident
+tends to stay forever. Since 1.6.0, look the client up in the console and set
+a temporary limit (`0` blocks), a duration and a reason. Every override
+expires on its own, between 1 minute and 30 days.
+
+<p align="center">
+  <img src="docs/admin-overrides.png" alt="Gateway console: a Temporary overrides card listing a block on API key demo partner and a 50 per 60 s limit for IP 127.0.0.1, and the override form under a client lookup" width="100%" />
+  <br>
+  <em>Screenshot of the real console after the curl session below, with two gateway replicas running.</em>
+</p>
+
+Real output, two replicas (`gw-a` on 8081, `gw-b` on 8082) on one Redis, with
+`gateway.config.example.json`. The override is set on `gw-a` and the next
+request goes to `gw-b`:
+
+```
+$ for i in 1 2 3 4 5 6; do curl -s -o /dev/null -w "%{http_code} " localhost:8082/api/search; done
+200 200 200 200 200 429
+$ curl -s -X PUT localhost:8081/_admin/api/routes/search/overrides -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"client":"ip:127.0.0.1","limit":50,"durationSeconds":86400,"reason":"partner backfill","resetBudget":true}'
+{"replaced":false,"reset":true,"override":{"route":"search","tier":"default","client":"ip:127.0.0.1","label":"IP 127.0.0.1","limit":50,"windowSeconds":60,"blocked":false,"expiresAt":"2026-12-17T20:48:26.221Z",...,"setBy":"gw-a"}}
+$ curl -s -o /dev/null -D - localhost:8082/api/search
+HTTP/1.1 200 OK
+RateLimit-Limit: 50
+RateLimit-Remaining: 49
+X-RateLimit-Override: expires-in=86400
+$ curl -s -X PUT localhost:8081/_admin/api/routes/tb/overrides -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" -d '{"apiKey":"demo partner","limit":0,"durationSeconds":3600,"reason":"runaway retry loop"}'
+$ curl -s -D - localhost:8082/api/tb -H "X-API-Key: demo-partner"
+HTTP/1.1 429 Too Many Requests
+X-RateLimit-Override: expires-in=3600
+Retry-After: 3600
+{"error":"Too Many Requests","message":"This client is temporarily blocked on this route","retryAfterMs":3599989}
+```
+
+How it works, and what it costs:
+
+- Overrides live in one Redis hash (`gw:overrides`, one key, so one slot on a
+  cluster). Each replica keeps a copy in memory, so the request path does a
+  Map lookup and **no extra Redis call**. A blocked client is answered without
+  touching Redis at all.
+- A change reaches the other replicas by Redis pub/sub: 2.7 ms and 6.8 ms after
+  the PUT returned in two test runs on one machine (`test/overrides.test.ts`
+  prints it). Every replica also re-reads the hash every
+  `OVERRIDES_RECONCILE_SECONDS` (default 30) and on every reconnect, in case a
+  notification was missed. That is one `HGETALL` per 30 s per replica, about
+  86,000 a month, not the 1.3 million a 2 s poll would cost.
+- A raised limit uses the same Redis counter as the normal one, so the client
+  keeps what it already spent; `"resetBudget": true` (ticked by default in the
+  console) gives a full budget now. When the override expires the client is
+  back on its normal limit, with nothing to clean up.
+- Overrides survive restarts and config reloads. Each set and remove is a log
+  line with the reason. `gateway_rate_limit_overrides_active` (per replica;
+  they should agree) and `gateway_override_requests_total{route,kind}` are in
+  `/metrics`.
+- Limits: at most 1,000 active overrides; on sliding-window routes at most
+  10,000 per window (the log keeps one entry per request, about 145 bytes
+  each). Overrides are per route; there is no "every route" override yet.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /_admin/api/overrides` | Every active override, with label, expiry and reason |
+| `PUT /_admin/api/routes/:id/overrides` with `{"apiKey": "<name>"}` or `{"tier": "...", "client": "..."}` plus `"limit"`, `"durationSeconds"`, optional `"windowSeconds"`, `"reason"`, `"resetBudget"` | Set or replace one client's override on that route |
+| `DELETE /_admin/api/routes/:id/overrides?apiKey=<name>` or `?tier=<tier>&client=ip:1.2.3.4` | Remove it now |
+
 Safety: with no `ADMIN_TOKEN` the console does not exist (`/_admin` is a 404).
 The token is compared in constant time and is never put in a cookie, so other
 sites cannot make a browser use it. The page runs under a strict

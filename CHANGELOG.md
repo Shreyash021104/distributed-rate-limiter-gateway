@@ -7,6 +7,28 @@ the first version intended to be tagged (see COMPANY.md, "Open decisions").
 
 ## [Unreleased]
 
+## [1.6.0]
+
+### Added
+- Temporary per-client overrides from the admin console and API: give one
+  client a different limit on one route, or block it (`limit: 0`), for 1
+  minute to 30 days, with a reason. Expires on its own. `PUT`, `DELETE
+  /_admin/api/routes/:id/overrides` and `GET /_admin/api/overrides`.
+- Overrides apply on every replica with no extra Redis call per request: each
+  replica keeps them in memory, updated by Redis pub/sub (measured 2.7 to 6.8
+  ms in tests) and re-read every `OVERRIDES_RECONCILE_SECONDS` (default 30).
+- Blocked clients get `429` with `Retry-After` set to the override's
+  remaining time, without touching Redis. Responses under an override carry
+  `X-RateLimit-Override: expires-in=<seconds>`.
+- `"resetBudget": true` gives the client a full budget under the new limit at
+  once (default on in the console).
+- Console: a "Temporary overrides" card, an override form under every client
+  lookup, and an override badge in the clients list.
+- Metrics `gateway_rate_limit_overrides_active` and
+  `gateway_override_requests_total{route,kind}`.
+- `test/overrides.test.ts` (10 tests, including a two-replica propagation
+  test) and an override test on the real 3-master Redis Cluster in CI.
+
 ## [1.5.0]
 
 ### Added
