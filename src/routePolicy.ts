@@ -6,6 +6,7 @@
 import type { FailMode, LimitBy, RouteMode } from "./config.js";
 import type { JwtVerifier } from "./jwt.js";
 import type { Algorithm, Limiter } from "./limiters/types.js";
+import type { Override } from "./overrides.js";
 
 /**
  * Everything the middleware needs to decide one request on one route: which
@@ -36,6 +37,16 @@ export interface RoutePolicy {
    * request path never touches it.
    */
   readonly tierLimiters?: ReadonlyMap<string, Limiter>;
+  /**
+   * Temporary per-client overrides set from the admin console. `lookup` takes
+   * the same key the limiter is called with and is a Map lookup (no Redis);
+   * `limiterFor` returns a limiter on this route's algorithm with the
+   * override's limit and window, cached per (limit, window).
+   */
+  readonly overrides?: {
+    lookup(key: string): Override | undefined;
+    limiterFor(override: Override): Limiter;
+  };
   /** Verifier and tier mapping for limitBy jwt. */
   readonly jwt?: {
     verifier: JwtVerifier;

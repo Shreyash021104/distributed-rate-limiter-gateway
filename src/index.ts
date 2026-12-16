@@ -3,7 +3,8 @@ import { env } from "./env.js";
 import { demoConfig, loadConfigFile } from "./config.js";
 import { createGateway, describeRoutes } from "./gateway.js";
 import { createConfigReloader } from "./configReload.js";
-import { isRedisReady, closeRedis, redisStatus } from "./redis.js";
+import { isRedisReady, closeRedis, redisStatus, redis } from "./redis.js";
+import { OverrideStore } from "./overrides.js";
 
 // Set as soon as a shutdown signal arrives so /ready can report it before
 // the server stops accepting connections.
@@ -16,6 +17,12 @@ let shuttingDown = false;
 const defaults = { upstream: env.upstreamUrl, limit: env.limit, windowSeconds: env.windowSeconds };
 const config = env.gatewayConfig ? loadConfigFile(env.gatewayConfig, defaults) : demoConfig(defaults);
 
+// Temporary per-client overrides (set from the admin console on any replica)
+// are mirrored in memory here and kept current by Redis pub/sub, so applying
+// one costs the request path a Map lookup, not a Redis call.
+const overrides = new OverrideStore(redis, { reconcileMs: env.overridesReconcileMs });
+void overrides.start();
+
 const app = createGateway({
   config,
   instanceId: env.instanceId,
@@ -25,6 +32,7 @@ const app = createGateway({
   redisStatus,
   isShuttingDown: () => shuttingDown,
   adminToken: env.adminToken,
+  overrides,
 });
 
 for (const warning of config.warnings) console.warn(`[config] warning: ${warning}`);
@@ -88,6 +96,7 @@ function shutdown(signal: string): void {
     force.unref();
 
     server.close(async () => {
+      await overrides.stop();
       await closeRedis();
       clearTimeout(force);
       console.log(`[${env.instanceId}] shutdown complete`);

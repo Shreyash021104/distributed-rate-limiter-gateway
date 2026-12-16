@@ -46,6 +46,17 @@ export const ADMIN_PAGE_HTML = `<!doctype html>
       </div>
     </div>
 
+    <div class="card">
+      <h2>Temporary overrides</h2>
+      <p class="muted">A different limit for one client on one route, or a block, that expires on its own. Set one from a client lookup below. Every replica applies it within milliseconds.</p>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Route</th><th>Client</th><th>Limit</th><th>Expires in</th><th>Reason</th><th></th></tr></thead>
+          <tbody id="overrides"></tbody>
+        </table>
+      </div>
+    </div>
+
     <div class="card" id="route-panel" hidden>
       <div class="row">
         <h2 id="route-title"></h2>
@@ -117,13 +128,17 @@ button:disabled { opacity: .5; cursor: default; }
 .bar { display: inline-block; width: 120px; height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; vertical-align: middle; margin-right: 8px; }
 .bar > span { display: block; height: 100%; background: var(--ok); }
 .bar > span.low { background: var(--warn); } .bar > span.empty { background: var(--bad); }
+.badge.override { color: var(--accent); }
+.override-form { margin-top: 10px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 6px; align-items: center; }
+.override-form input.num { flex: 0 1 110px; }
+.override-form input.reason { flex: 1 1 200px; }
 .result { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 `;
 
 export const ADMIN_APP_JS = `"use strict";
 (function () {
   var TOKEN_KEY = "gateway-admin-token";
-  var state = { token: "", overview: null, route: null, timer: null };
+  var state = { token: "", overview: null, route: null, timer: null, lookup: null };
   var $ = function (id) { return document.getElementById(id); };
 
   function store(value) {
@@ -142,7 +157,16 @@ export const ADMIN_APP_JS = `"use strict";
   function seconds(ms) {
     if (!ms) return "now";
     var s = Math.ceil(ms / 1000);
-    return s < 120 ? s + " s" : Math.ceil(s / 60) + " min";
+    if (s < 120) return s + " s";
+    if (s < 7200) return Math.ceil(s / 60) + " min";
+    if (s < 172800) return Math.round(s / 360) / 10 + " h";
+    return Math.round(s / 8640) / 10 + " days";
+  }
+  function overrideText(o) {
+    return o.blocked ? "blocked" : o.limit + " / " + o.windowSeconds + " s";
+  }
+  function query(target) {
+    return "tier=" + encodeURIComponent(target.tier) + "&client=" + encodeURIComponent(target.client);
   }
   function showError(message) {
     var box = $("error");
@@ -220,7 +244,7 @@ export const ADMIN_APP_JS = `"use strict";
       if (!window.confirm("Give " + label + " a full budget on this route now?")) return;
       button.disabled = true;
       call("POST", "/routes/" + encodeURIComponent(state.route) + "/reset", target)
-        .then(function (result) { showError(""); renderLookup(result); return loadClients(); })
+        .then(function (result) { showError(""); showLookup(result); return loadClients(); })
         .catch(function (e) { showError(e.message); button.disabled = false; });
     });
     return button;
@@ -236,8 +260,109 @@ export const ADMIN_APP_JS = `"use strict";
     var bar = budgetCell(c);
     while (bar.firstChild) line.appendChild(bar.firstChild);
     line.appendChild(el("span", c.limited ? "limited, next request allowed in " + seconds(c.retryAfterMs) : c.tracked ? "full again in " + seconds(c.resetMs) : "full budget, no state in Redis", "muted"));
-    if (c.tracked) line.appendChild(resetButton({ tier: c.tier, client: c.client }, c.label));
+    if (c.tracked && !(c.override && c.override.blocked)) line.appendChild(resetButton({ tier: c.tier, client: c.client }, c.label));
     box.appendChild(line);
+    if (c.override) {
+      var active = el("div", null, "result");
+      active.appendChild(el("span", "override", "badge override"));
+      active.appendChild(el("span", overrideText(c.override) + ", expires in " + seconds(c.override.expiresInMs) +
+        (c.override.reason ? " \u00b7 " + c.override.reason : "")));
+      active.appendChild(removeButton(c.override));
+      box.appendChild(active);
+    }
+    box.appendChild(overrideForm(c));
+  }
+
+  // The form that sets (or replaces) a temporary override for the client
+  // shown in the lookup. Suggests double the current limit; 0 blocks.
+  function overrideForm(c) {
+    var form = el("form", null, "override-form");
+    form.appendChild(el("span", c.override ? "Replace override:" : "Temporary limit:", "muted"));
+    var limit = el("input", null, "num");
+    limit.type = "number"; limit.min = "0"; limit.required = true;
+    limit.value = String(c.override ? c.override.limit : Math.max(1, c.limit * 2));
+    limit.title = "Requests per window. 0 blocks this client.";
+    form.appendChild(limit);
+    form.appendChild(el("span", "(0 blocks) for", "muted"));
+    var duration = el("select");
+    [["15 min", 900], ["1 hour", 3600], ["24 hours", 86400], ["7 days", 604800]].forEach(function (d, i) {
+      var opt = el("option", d[0]); opt.value = String(d[1]); if (i === 2) opt.selected = true; duration.appendChild(opt);
+    });
+    form.appendChild(duration);
+    var reason = el("input", null, "reason");
+    reason.placeholder = "Reason (shown in the log and here)"; reason.maxLength = 200;
+    form.appendChild(reason);
+    var resetLabel = el("label", null, "muted");
+    var resetBox = el("input");
+    resetBox.type = "checkbox"; resetBox.checked = true;
+    resetLabel.appendChild(resetBox);
+    resetLabel.appendChild(document.createTextNode(" full budget now"));
+    resetLabel.title = "Otherwise the client keeps what it already spent and refills at the new rate.";
+    form.appendChild(resetLabel);
+    var submit = el("button", "Apply");
+    submit.type = "submit";
+    form.appendChild(submit);
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      var n = Number(limit.value);
+      var label = n === 0 ? "Block " + c.label : "Set " + c.label + " to " + n + " requests per window";
+      if (!window.confirm(label + " on this route for " + duration.options[duration.selectedIndex].text + "?")) return;
+      submit.disabled = true;
+      call("PUT", "/routes/" + encodeURIComponent(state.route) + "/overrides",
+        { tier: c.tier, client: c.client, limit: n, durationSeconds: Number(duration.value), reason: reason.value, resetBudget: resetBox.checked })
+        .then(function () { showError(""); return refreshLookup(); })
+        .then(function () { loadOverrides(); loadClients(); })
+        .catch(function (e) { showError(e.message); submit.disabled = false; });
+    });
+    return form;
+  }
+
+  function removeButton(o) {
+    var button = el("button", "Remove");
+    button.type = "button";
+    button.addEventListener("click", function () {
+      if (!window.confirm("Remove the override for " + o.label + " on route " + o.route + "? Its normal limit applies again at once.")) return;
+      button.disabled = true;
+      call("DELETE", "/routes/" + encodeURIComponent(o.route) + "/overrides?" + query(o))
+        .then(function () { showError(""); return refreshLookup(); })
+        .then(function () { loadOverrides(); loadClients(); })
+        .catch(function (e) { showError(e.message); button.disabled = false; });
+    });
+    return button;
+  }
+
+  function refreshLookup() {
+    var c = state.lookup;
+    if (!c || c.route !== state.route) return Promise.resolve();
+    return call("GET", "/routes/" + encodeURIComponent(c.route) + "/budget?" + query(c)).then(showLookup);
+  }
+  function showLookup(c) { state.lookup = c; renderLookup(c); }
+
+  function loadOverrides() {
+    return call("GET", "/overrides").then(function (data) {
+      var body = $("overrides");
+      body.textContent = "";
+      if (data.overrides.length === 0) {
+        var tr = el("tr");
+        var td = el("td", "None active.", "muted");
+        td.colSpan = 6;
+        tr.appendChild(td);
+        body.appendChild(tr);
+      }
+      data.overrides.forEach(function (o) {
+        var tr = el("tr");
+        tr.appendChild(el("td")).appendChild(el("code", o.route + (o.routeExists ? "" : " (not in config)")));
+        var who = el("td");
+        who.appendChild(el("div", o.label));
+        who.appendChild(el("span", "tier " + o.tier, "muted"));
+        tr.appendChild(who);
+        tr.appendChild(el("td")).appendChild(el("span", overrideText(o), "badge " + (o.blocked ? "limited" : "override")));
+        tr.appendChild(el("td", seconds(o.expiresInMs)));
+        tr.appendChild(el("td", o.reason || "", "muted"));
+        tr.appendChild(el("td")).appendChild(removeButton(o));
+        body.appendChild(tr);
+      });
+    }).catch(function (e) { showError(e.message); });
   }
 
   function loadClients() {
@@ -263,6 +388,7 @@ export const ADMIN_APP_JS = `"use strict";
         var who = el("td");
         who.appendChild(el("div", c.label));
         if (c.limited) who.appendChild(el("span", shadow ? "would be limited" : "limited", "badge limited"));
+        if (c.override) who.appendChild(el("span", "override " + overrideText(c.override), "badge override"));
         tr.appendChild(who);
         tr.appendChild(el("td", c.tier));
         tr.appendChild(budgetCell(c));
@@ -280,13 +406,13 @@ export const ADMIN_APP_JS = `"use strict";
     state.route = id;
     $("route-panel").hidden = false;
     $("route-title").textContent = "Route " + id;
-    renderLookup(null);
+    showLookup(null);
     renderOverview();
     loadClients();
   }
 
   function tick() {
-    if ($("auto").checked && state.route && !document.hidden) loadClients();
+    if ($("auto").checked && state.route && !document.hidden) { loadClients(); loadOverrides(); }
   }
 
   function connect(token) {
@@ -299,6 +425,7 @@ export const ADMIN_APP_JS = `"use strict";
       showError("");
       renderOverview();
       if (overview.routes.length && !state.route) selectRoute(overview.routes[0].id);
+      loadOverrides();
       if (!state.timer) state.timer = setInterval(tick, 3000);
     });
   }
@@ -325,7 +452,7 @@ export const ADMIN_APP_JS = `"use strict";
       ? "apiKey=" + encodeURIComponent(key)
       : "tier=" + encodeURIComponent($("lookup-tier").value) + "&client=" + encodeURIComponent($("lookup-client").value.trim());
     call("GET", "/routes/" + encodeURIComponent(state.route) + "/budget?" + params)
-      .then(function (c) { showError(""); renderLookup(c); })
+      .then(function (c) { showError(""); showLookup(c); })
       .catch(function (e) { showError(e.message); });
   });
 

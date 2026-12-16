@@ -8,6 +8,7 @@ import {
   limiterCheckDuration,
   limiterErrorsTotal,
   jwtRejectionsTotal,
+  overrideRequestsTotal,
 } from "./metrics.js";
 
 // Requests are keyed by the identity the route's `limitBy` names (see
@@ -101,6 +102,47 @@ export function rateLimitMiddleware(limiterOrPolicy: Limiter | RoutePolicy) {
     // starts on the pro limit instead of inheriting a half-spent free bucket.
     const key = policy.routeId ? `${policy.routeId}:${tier}:${identity.key}` : identity.key;
 
+    // A temporary override from the admin console, looked up in memory (the
+    // replica's copy is kept current by pub/sub, see overrides.ts). It uses
+    // the same Redis key as the normal limit, so raising a limit keeps what
+    // the client already spent, and when the override expires the client is
+    // back on its normal budget with nothing to clean up.
+    const override = policy.routeId ? policy.overrides?.lookup(key) : undefined;
+    let overrideHeader: string | undefined;
+    if (override && policy.overrides) {
+      const expiresInSeconds = Math.max(1, Math.ceil((override.expiresAt - Date.now()) / 1000));
+      overrideHeader = `expires-in=${expiresInSeconds}`;
+      if (override.limit === 0) {
+        // Blocked: answered without touching Redis, so a blocked scraper
+        // costs the gateway a Map lookup and nothing else.
+        overrideRequestsTotal.inc({ route, kind: "blocked" });
+        if (policy.mode === "shadow") {
+          requestsTotal.inc({ algorithm, outcome: "shadow_rejected", route, tier });
+          observeOnFinish(res, algorithm, "shadow_rejected", start);
+          next();
+          return;
+        }
+        requestsTotal.inc({ algorithm, outcome: "rejected", route, tier });
+        observeOnFinish(res, algorithm, "rejected", start);
+        res.setHeader("RateLimit-Limit", "0");
+        res.setHeader("RateLimit-Remaining", "0");
+        res.setHeader("RateLimit-Reset", String(expiresInSeconds));
+        res.setHeader("X-RateLimit-Limit", "0");
+        res.setHeader("X-RateLimit-Remaining", "0");
+        res.setHeader("X-RateLimit-Reset", String(expiresInSeconds));
+        res.setHeader("X-RateLimit-Override", overrideHeader);
+        res.setHeader("Retry-After", String(expiresInSeconds));
+        res.status(429).json({
+          error: "Too Many Requests",
+          message: "This client is temporarily blocked on this route",
+          retryAfterMs: override.expiresAt - Date.now(),
+        });
+        return;
+      }
+      overrideRequestsTotal.inc({ route, kind: "custom" });
+      limiter = policy.overrides.limiterFor(override);
+    }
+
     let result;
     let outcome: "allowed" | "rejected";
     try {
@@ -185,6 +227,7 @@ export function rateLimitMiddleware(limiterOrPolicy: Limiter | RoutePolicy) {
     res.setHeader("X-RateLimit-Reset", String(resetSeconds));
     res.setHeader("X-RateLimit-Algorithm", algorithm);
     if (known || tierFromToken) res.setHeader("X-RateLimit-Tier", tier);
+    if (overrideHeader) res.setHeader("X-RateLimit-Override", overrideHeader);
 
     if (!result.allowed) {
       res.setHeader("Retry-After", String(Math.ceil(result.retryAfterMs / 1000)));

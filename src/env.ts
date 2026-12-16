@@ -175,6 +175,12 @@ const parsed = {
 
   // Empty when the admin console is off.
   adminToken: adminToken(),
+
+  // Temporary per-client overrides reach every replica by Redis pub/sub in
+  // milliseconds. This is the safety net: a full re-read of the overrides
+  // hash this often, in case a notification was missed while the subscriber
+  // connection was down. One HGETALL per interval per replica.
+  overridesReconcileMs: num("OVERRIDES_RECONCILE_SECONDS", 30, { min: 1, max: 3600 }) * 1000,
 };
 
 if (problems.length > 0) {
