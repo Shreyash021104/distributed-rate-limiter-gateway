@@ -16,10 +16,16 @@ Use only these. Do not add numbers that are not here.
 
 - Three algorithms (token bucket, sliding window log, fixed window), each one
   Redis Lua script, so a check is one EVALSHA and atomic across instances.
-- CI runs 125 unit and integration tests against a real Redis, plus five
-  scripts against real gateway processes: two instances sharing one limit,
-  fixed-window boundary burst, Redis outage, live reload under load, JWKS key
-  rotation.
+- CI runs 164 unit and integration tests against a real Redis and 16 against
+  a real 3-master Redis Cluster, plus six scripts against real gateway
+  processes: two instances sharing one limit, fixed-window boundary burst,
+  Redis outage, live reload under load, JWKS key rotation, and two gateways on
+  a Redis Cluster.
+- Redis Cluster (2026-12-16 meeting): before 1.5.0, pointing `REDIS_URL` at a
+  cluster node left 4 of 6 test clients unlimited while `/ready` said 200.
+  Now `REDIS_CLUSTER_NODES` works (12 clients x 3 algorithms held to exactly
+  the limit, 0 failed open) and a mis-pointed `REDIS_URL` reports not ready.
+  A good "what broke" story for the posts.
 - Boundary burst, measured by `npm run test:boundary-burst`: fixed window let
   10 through against a limit of 5; sliding window held at 5.
 - Redis outage, measured by `npm run test:redis-outage` (2026-12-14 meeting):

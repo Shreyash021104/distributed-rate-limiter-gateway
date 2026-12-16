@@ -1,4 +1,4 @@
-import type { Redis } from "ioredis";
+import { readBatch, type RedisClient } from "../redisCluster.js";
 import { redis } from "../redis.js";
 import { registerScript } from "./registerScript.js";
 import { scanKeys, type ScanResult } from "./scan.js";
@@ -21,7 +21,7 @@ export class FixedWindowLimiter implements InspectableLimiter {
 
   constructor(
     private readonly options: FixedWindowOptions,
-    private readonly client: Redis = redis
+    private readonly client: RedisClient = redis
   ) {
     this.limit = options.limit;
     registerScript(this.client, "fixedWindow", "fixedWindow.lua", 1);
@@ -61,7 +61,12 @@ export class FixedWindowLimiter implements InspectableLimiter {
   async peekMany(keys: string[]): Promise<BudgetSnapshot[]> {
     if (keys.length === 0) return [];
     const { bucket, msUntilRollover } = this.currentWindow(Date.now());
-    const values = await this.client.mget(...keys.map((key) => `fw:${key}:${bucket}`));
+    // One GET per key rather than MGET: in a cluster, MGET across clients is
+    // refused with CROSSSLOT. readBatch keeps it one round trip per node.
+    const values = await readBatch(
+      this.client,
+      keys.map((key) => ["get", `fw:${key}:${bucket}`])
+    );
     const { limit } = this.options;
     return values.map((value) => {
       const count = value === null ? 0 : Number(value);

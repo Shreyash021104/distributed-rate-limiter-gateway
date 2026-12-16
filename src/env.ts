@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { parseClusterNodes, type ClusterNodesSetting } from "./redisCluster.js";
 
 // Configuration is validated at boot rather than coerced lazily at the call
 // site. `Number(process.env.RATE_LIMIT)` on a typo silently yields NaN, and
@@ -46,6 +47,17 @@ function url(name: string, fallback: string, protocols: string[]): string {
     problems.push(`${name}="${raw}" is not a valid URL`);
   }
   return raw;
+}
+
+// Seed nodes of a Redis Cluster (AWS ElastiCache with cluster mode on,
+// Memorystore Cluster, a self-run cluster). When set, the gateway uses the
+// cluster client and REDIS_URL is ignored. Unset: REDIS_URL, a single Redis.
+function clusterNodes(): ClusterNodesSetting | undefined {
+  const raw = process.env.REDIS_CLUSTER_NODES;
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const { setting, problem } = parseClusterNodes(raw);
+  if (problem) problems.push(problem);
+  return setting;
 }
 
 function bool(name: string, fallback: boolean): boolean {
@@ -111,6 +123,7 @@ function adminToken(): string {
 const parsed = {
   port: num("PORT", 8080, { min: 1, max: 65535 }),
   redisUrl: url("REDIS_URL", "redis://localhost:6379", ["redis", "rediss"]),
+  redisCluster: clusterNodes(),
   upstreamUrl: url("UPSTREAM_URL", "http://localhost:9000", ["http", "https"]),
   mockUpstreamPort: num("MOCK_UPSTREAM_PORT", 9000, { min: 1, max: 65535 }),
 

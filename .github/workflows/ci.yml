@@ -78,6 +78,23 @@ jobs:
       - name: Run JWKS key rotation test
         run: npm run test:jwks
 
+      # Managed Redis in cluster mode spreads counters over several masters.
+      # Before 1.5.0 that made most clients fail open with MOVED errors while
+      # /ready said 200. These start a real 3-master cluster and prove limits,
+      # the admin console and the misconfiguration guard all hold on it.
+      - name: Start a 3-master Redis Cluster
+        run: sh scripts/start-redis-cluster.sh
+
+      - name: Redis Cluster tests (limiters, cross-slot reads, admin console)
+        run: npm run test:cluster
+        env:
+          REDIS_CLUSTER_NODES: 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+
+      - name: Run Redis Cluster multi-gateway proof
+        run: npm run test:cluster-gateway
+        env:
+          REDIS_CLUSTER_NODES: 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+
       - name: Start mock upstream and gateway for k6 load test
         run: |
           npm run mock-upstream &

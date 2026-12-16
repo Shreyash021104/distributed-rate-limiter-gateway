@@ -7,6 +7,31 @@ the first version intended to be tagged (see COMPANY.md, "Open decisions").
 
 ## [Unreleased]
 
+## [1.5.0]
+
+### Added
+- Redis Cluster support: set `REDIS_CLUSTER_NODES` (seed nodes as `host:port`
+  or `redis://` / `rediss://` URLs) and the gateway uses a cluster client. All
+  three algorithms, tiers, per-user limits, shadow mode and the `/_admin`
+  console work on a cluster. TLS clusters (ElastiCache) keep the hostname for
+  certificate checks.
+- Guard against the silent misconfiguration: a gateway whose `REDIS_URL`
+  points at a cluster node logs why and reports not ready (`/ready` 503,
+  `redis: "misconfigured: ..."`). Before, it connected, said ready, and failed
+  open on every key another node owned (4 of 6 test clients unlimited).
+- `/ready` and the console show `ready (cluster, N masters)`.
+- `scripts/start-redis-cluster.sh` (local `redis-server` or Docker),
+  `npm run test:cluster` (16 tests on a real 3-master cluster) and
+  `npm run test:cluster-gateway` (two real gateways, 12 clients x 3
+  algorithms), both in CI.
+- CODE_OF_CONDUCT.md (Contributor Covenant 2.1).
+
+### Fixed
+- The console's batched reads no longer use one pipeline or `MGET` across
+  clients, which a cluster refuses; they are grouped per node. Listing clients
+  scans every master, not just one.
+- The "connected" log line no longer prints the password in `REDIS_URL`.
+
 ## [1.4.0]
 
 ### Added

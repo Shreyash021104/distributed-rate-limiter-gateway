@@ -13,7 +13,8 @@ correctly across any number of gateway instances, with per-route budgets,
 API-key or JWT-plan tiers, per-user limits keyed on a verified JWT claim (keys
 fetched from your identity provider's JWKS), and a
 fail-open or fail-closed choice per route, from one JSON file you can change
-live and try in shadow mode first.
+live and try in shadow mode first. Works on one Redis or a Redis Cluster
+(managed cluster mode included), proven in CI on both.
 
 **Problem.** In-process rate limiters (the default in most frameworks) give
 each instance its own counter, so 3 replicas means 3x the limit. Fixing that
@@ -37,6 +38,7 @@ and per-customer limits without running a full API management platform.
 | Envoy `jwt_authn` | Fetches `remote_jwks` with a cache duration; docs say "OpenID Connect Discovery is not supported" [19] | Supports discovery, with the issuer check OIDC requires. |
 | APISIX limit-count | Apache gateway plugin; a `jwt_claim` key type was requested as a new feature in issue #11918 ("Currently, the `limit-count` plugin supports only static keys") [12] | Ships per-claim limits today, verified before use. |
 | Kong (open source) vs Tyk: reading and resetting a client's limit | Kong users asking for an endpoint to see whether a consumer is limited were told "There is no such option" [22]; reading usage meant response headers or a database table [23]. Tyk documents a reset endpoint and a "Reset Quota" button [24] | `/_admin` console and API in the MIT core: clients most limited first, a lookup that spends nothing, and reset. |
+| envoyproxy/ratelimit and rate-limit-redis on Redis Cluster | envoyproxy/ratelimit has `REDIS_TYPE` single, sentinel or cluster [2][25]; rate-limit-redis added a separate `sendCommandCluster` option for node-redis clusters [26] | One env var (`REDIS_CLUSTER_NODES`), and a guard that refuses a cluster node behind `REDIS_URL` instead of failing open. |
 | Zuplo / Unkey (hosted) | Hosted API management with dynamic per-customer limits ("premium customers get higher throughput, free-tier users get a lower ceiling") [4] | Hosted and paid at scale. This is self-hosted, MIT, and the only cost is your Redis. |
 
 ## Business model
@@ -53,20 +55,21 @@ hosted version is not on the roadmap.
 - So 10,000 active clients on a token bucket is about 1.5 MB; the same clients on a sliding window with limit 1000 is about 1.45 GB. Prefer token bucket for high tier limits.
 - JWT verification is CPU only, before Redis. Measured 2026-12-14 on one core (Xeon 2.1 GHz, Node 22.23): first verify HS256 7.0 us, RS256 30.5 us, ES256 87.6 us; repeat of a cached token about 0.2 us. At 1,000 rps of fresh ES256 tokens that is under 9% of one core; with normal token reuse it is negligible.
 - JWKS (measured 2026-12-15, same machine): the first token after boot waited 26 to 29 ms for a local fetch; later fresh RS256 tokens 36 to 56 us. One fetch per cache period per replica: about 144 a day at the 600 s default. Demo JWKS with one key is 406 bytes. Unknown-kid refetches capped at one per 30 s, because IdP JWKS endpoints are rate limited (Auth0 community thread, June 2026 [20]).
+- Redis Cluster (measured 2026-12-16, local 3 masters, Redis 7.0.15): still one script call per request, routed to the owning master. A console read of N clients is one pipeline per master, not per client. With one master down and no replicas, affected requests fail open in about 165 ms (was 320 ms with ioredis's default retry delays). Managed cluster prices not checked this run.
 - Upstash Redis free tier: 250 MB data, 500K commands per month; pay as you go $0.20 per 100K commands [5]. That is about $2 per million rate-limited requests.
 
-## Leadership status (after 2026-12-15 18:10 meeting)
+## Leadership status (after 2026-12-16 10:10 meeting)
 
 | Seat | Status | Top risk now |
 |---|---|---|
-| CEO | Operators can now see and unblock customers from a console. | Still no published release or users. |
-| CPO | `/_admin` console: routes, clients most limited first, lookup, reset. | Per-scope / per-client-app limits still missing. |
-| CTO | 153 tests (was 125) + 5 proof scripts in CI. | Redis Cluster unverified; deferred three times, next meeting's default. |
-| CISO | API keys no longer stored raw in Redis; admin token 32+ bytes, constant-time, no cookies, strict CSP. 0 npm audit findings. | Private vulnerability reporting off (Shreyash); `/_admin` exposed if operators skip network rules. |
-| COO | CHANGELOG 1.4.0, demo admin token in compose. | Release and 8 Dependabot PRs wait on Shreyash; CODE_OF_CONDUCT missing. |
-| CMO | Real console screenshot in README. | Topics unset; 0 stars. |
-| CFO | Listing uses `SCAN` capped at 5,000 keys, pipelined reads. | No measured monthly cost for a hosted deployment. |
-| GC | IPs and token subjects only behind the admin token. | Demo secrets and demo admin token are public; must never be used for real. |
+| CEO | Works on managed Redis in cluster mode; the silent fail-open is gone. | Still no published release or users. |
+| CPO | Cluster is one env var; console works on it. | Per-scope limits and temporary overrides still missing. |
+| CTO | 180 tests (164 standalone + 16 on a real 3-master cluster) + 6 proof scripts in CI. | Failover with replicas measured only without replicas. |
+| CISO | Redis passwords no longer logged; TLS clusters keep hostname checks. 0 audit findings. | Private vulnerability reporting off (Shreyash); client-chosen `{...}` hash tags can pin one client's keys to one slot. |
+| COO | CODE_OF_CONDUCT.md added; local and CI cluster in one script. | Release and 8 Dependabot PRs wait on Shreyash. |
+| CMO | README cluster section with real output; overclaim corrected. | Topics unset; 0 stars. |
+| CFO | Console reads stay one round trip per master. | No measured monthly cost for a hosted deployment. |
+| GC | Contributor Covenant 2.1 from the canonical source; no new dependency. | Code of conduct contact is an issue, not an email (Shreyash may change). |
 
 ## Roadmap (prioritised)
 
@@ -76,7 +79,7 @@ hosted version is not on the roadmap.
 4. [x] Cost-aware warning at boot and reload for large sliding-window limits [CFO/CTO] (2026-12-10)
 5. [x] Per-route key source: limit by a header, or by a verified JWT claim, with plan-claim tiers [CPO] (2026-12-14)
 6. [x] Operator console and admin API (off by default, token required): effective routes, clients most limited first, budget lookup without spending, reset [CPO/COO] (2026-12-15)
-7. [ ] Redis Cluster support verified with a test (scripts are single-key today) [CTO]
+7. [x] Redis Cluster support: `REDIS_CLUSTER_NODES`, cluster-aware console, mis-pointed `REDIS_URL` refused, 3-master cluster in CI [CTO] (2026-12-16)
 8. [ ] OpenTelemetry tracing across gateway and upstream [CTO]
 9. [x] Launch drafts in LAUNCH.md per the social post rules [CMO] (2026-12-15)
 10. [ ] Repo topics, description and homepage via the REST API [CMO]
@@ -90,6 +93,8 @@ hosted version is not on the roadmap.
 18. [ ] Token revocation hook (deny list in Redis by `jti`) for compromised tokens [CISO]
 19. [x] API keys hashed before they become Redis keys [CISO] (2026-12-15)
 20. [ ] Temporary per-client overrides from the console (e.g. double a customer's limit for 24 h) [CPO/COO]
+21. [ ] Neutralise client-chosen Redis Cluster hash tags (`{...}`) in key material, with a one-time counter reset note [CISO]
+22. [ ] Measure cluster failover with replicas (promote a replica under load) and publish the numbers [CTO]
 
 ## Launch readiness checklist
 
@@ -100,7 +105,7 @@ hosted version is not on the roadmap.
 - [x] README as landing page: pitch, real demo, usage, comparison vs real alternatives with sources (comparison table added 2026-12-14) [CPO/CMO]
 - [x] SECURITY.md, Dependabot, least-privilege CI token, no secrets in repo, known vulnerabilities fixed [CISO]
 - [x] Branch protection on main requiring CI status checks only (no required reviews) [CISO/COO]
-- [ ] CONTRIBUTING.md (present), CODE_OF_CONDUCT.md (missing; canonical text could not be fetched on 2026-12-15, not written from memory), issue and PR templates (done), 3-5 good first issues (missing) [COO/CMO]
+- [ ] CONTRIBUTING.md (present), CODE_OF_CONDUCT.md (added 2026-12-16 from the canonical Contributor Covenant 2.1), issue and PR templates (done), 3-5 good first issues (missing) [COO/CMO]
 - [ ] Semver tagged GitHub release with CHANGELOG.md (CHANGELOG done; release needs Shreyash) [COO]
 - [x] Package or container publishing workflow prepared, with Shreyash's steps [COO]
 - [x] Cost and business model section with real measured or sourced numbers [CFO]
@@ -111,16 +116,18 @@ hosted version is not on the roadmap.
 
 ## Open decisions for Shreyash
 
-- Publish the first release, now v1.4.0 (it includes everything in 1.1.0 to 1.3.0): Releases > Draft a new release > new tag `v1.4.0` on main > paste the 1.4.0 to 1.1.0 sections of CHANGELOG.md > Publish. This runs `.github/workflows/image.yml`, which pushes `ghcr.io/shreyash021104/distributed-rate-limiter-gateway:1.4.0` and `:latest` with the built-in GITHUB_TOKEN (no secret needed). Then, if he wants the image pullable by anyone, open the package (Profile > Packages) > Package settings > Change visibility > Public.
+- Publish the first release, now v1.5.0 (it includes everything in 1.1.0 to 1.4.0): Releases > Draft a new release > new tag `v1.5.0` on main > paste the 1.5.0 to 1.1.0 sections of CHANGELOG.md > Publish. This runs `.github/workflows/image.yml`, which pushes `ghcr.io/shreyash021104/distributed-rate-limiter-gateway:1.5.0` and `:latest` with the built-in GITHUB_TOKEN (no secret needed). Then, if he wants the image pullable by anyone, open the package (Profile > Packages) > Package settings > Change visibility > Public.
 - Review the 8 open Dependabot PRs (#8 to #15). All checks are green; express 5.3, ioredis 6, http-proxy-middleware 4 and the Node 25 base image are major bumps worth reading first.
 - Enable private vulnerability reporting (repo Settings > Code security) so SECURITY.md's primary channel works.
 - Whether the live Render demo should keep tracking `main` (it now serves the config-driven gateway; with no `GATEWAY_CONFIG` set it keeps the old 3 demo routes).
 - Set GitHub topics (repo page > About > gear icon): rate-limiting, api-gateway, redis, lua, nodejs, typescript, distributed-systems, rate-limiter, jwt, jwks. The API write was refused from the automated environment on 2026-12-10 and again on 2026-12-15.
 - Rewrite and post the LAUNCH.md drafts only when he wants to; nothing has been posted.
-- Optional: add CODE_OF_CONDUCT.md with GitHub's template picker (Add file > Create new file > name it CODE_OF_CONDUCT.md > "Choose a code of conduct template").
+- Optional: CODE_OF_CONDUCT.md's contact line points to "open an issue asking for a private channel"; replace it with an email if he prefers.
 - If the live Render demo tracks main: it gets the console only if `ADMIN_TOKEN` is set there. Leaving it unset keeps `/_admin` a 404, which is the safe default for a public demo.
 
 ## Decision Log
+
+- **2026-12-16 10:10.** Shipped Redis Cluster support: `REDIS_CLUSTER_NODES`, console reads grouped per master and listing on every master, and a guard that makes a gateway whose `REDIS_URL` is a cluster node report not ready (it used to fail open for 4 of 6 test clients while saying ready). A real 3-master cluster now runs in CI. Redis password redaction in logs and CODE_OF_CONDUCT.md bundled. CTO's proposal won as a correctness blocker. [Minutes](meetings/2026-12-16-1010.md).
 
 - **2026-12-15 18:10.** Shipped the operator console: `ADMIN_TOKEN` turns on `/_admin`, showing routes as enforced, clients most limited first, a budget lookup that spends nothing, and a reset that applies on every replica. API keys are now hashed before they become Redis keys (CISO blocker, bundled). COO's proposal won; CTO's Redis Cluster test deferred a third time and is next meeting's default. [Minutes](meetings/2026-12-15-1810.md).
 
@@ -157,3 +164,7 @@ hosted version is not on the roadmap.
 22. Kong Nation, "Check if consumer has been rate limited" (2019-03/04): https://discuss.konghq.com/t/check-if-consumer-has-been-rate-limited/3038 (asked for an endpoint or dashboard; reply: "There is no such option.")
 23. Kong Nation, "Reading rate-limiting current status" (2018-04, reply 2021-03): https://discuss.konghq.com/t/reading-rate-limiting-current-status/834 (answer was response headers, which spend a request, or querying the `ratelimiting_metrics` table directly). Kong Nation, "Reset limit" (2022-04-27): https://discuss.konghq.com/t/reset-limit-2kk-call-request-community-version/10115 ("how we can reset or restart this count ?", no answer shown).
 24. Tyk request quotas: https://tyk.io/docs/api-management/request-quotas (manual reset `POST /tyk/keys/reset/{key_id}` and a Dashboard "Reset Quota" button; the reset "directly deletes the corresponding quota tracking key in Redis").
+25. envoyproxy/ratelimit README: https://github.com/envoyproxy/ratelimit (`REDIS_TYPE` "single", "sentinel" or "cluster"; read via a stored copy of commit f4e76690, partly as a summary, not verbatim)
+26. rate-limit-redis PR #223 (merged): https://github.com/express-rate-limit/rate-limit-redis/pull/223 (adds `sendCommandCluster`; readme: "In cluster mode, node-redis requires a little extra information to help route the command to to correct server.")
+27. ioredis 5.11.1 README (as shipped in the npm package): "All keys in a pipeline should belong to slots served by the same node"; "When using Redis Cluster, one pipeline per node is created"; "Special Note: Aws Elasticache Clusters with TLS" (`dnsLookup: (address, callback) => callback(null, address)`). https://github.com/redis/ioredis
+28. AWS Knowledge Center, CROSSSLOT error: https://aws.amazon.com/premiumsupport/knowledge-center/elasticache-crossslot-keys-error-redis/ ("CROSSSLOT Keys in request don't hash to the same slot"; "keys must be in the same hash slot and not just the same node")

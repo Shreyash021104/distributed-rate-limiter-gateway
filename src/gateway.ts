@@ -1,7 +1,7 @@
 import express from "express";
 import type { Express, Request, Response, Router } from "express";
 import { createProxyMiddleware } from "http-proxy-middleware";
-import type { Redis } from "ioredis";
+import type { RedisClient } from "./redisCluster.js";
 import { configVersion, type GatewayConfig, type RouteConfig } from "./config.js";
 
 export { configVersion } from "./config.js";
@@ -16,7 +16,7 @@ export interface GatewayOptions {
   trustProxy: boolean | number;
   upstreamTimeoutMs: number;
   /** Redis client for the limiters; defaults to the app-wide singleton. */
-  redis?: Redis;
+  redis?: RedisClient;
   /** Whether the limiter's Redis is usable, for /ready. */
   isRedisReady: () => boolean;
   redisStatus: () => string;
