@@ -9,6 +9,8 @@ import { configInfo, registry, upstreamErrorsTotal } from "./metrics.js";
 import { rateLimitMiddleware } from "./rateLimitMiddleware.js";
 import { ApiKeyIndex, buildRoutePolicy, type RoutePolicy } from "./policy.js";
 import { ADMIN_PREFIX, createAdminRouter } from "./admin.js";
+import { OverrideStore } from "./overrides.js";
+import { redis as defaultRedis } from "./redis.js";
 
 export interface GatewayOptions {
   config: GatewayConfig;
@@ -24,6 +26,13 @@ export interface GatewayOptions {
   isShuttingDown: () => boolean;
   /** Bearer token for the admin console at /_admin. Absent or empty: no console. */
   adminToken?: string;
+  /**
+   * Temporary per-client overrides shared through Redis. Defaults to a store
+   * on the limiters' Redis that is not subscribed: it applies overrides set
+   * through this process only. index.ts passes a started one, so every
+   * replica applies every override.
+   */
+  overrides?: OverrideStore;
 }
 
 /** The gateway app plus the handle that swaps its route policy at runtime. */
@@ -46,6 +55,8 @@ export interface Gateway extends Express {
 export function createGateway(options: GatewayOptions): Gateway {
   const { instanceId } = options;
   const app = express() as Gateway;
+  const overrides = options.overrides ?? new OverrideStore(options.redis ?? defaultRedis);
+  options = { ...options, overrides };
 
   // The route table lives in its own Router, held in one variable, so a
   // reload is a single reference swap. A request that has already entered
@@ -137,6 +148,7 @@ export function createGateway(options: GatewayOptions): Gateway {
         instanceId,
         redisStatus: options.redisStatus,
         view: () => live,
+        overrides,
       })
     );
   }
@@ -176,7 +188,7 @@ function buildRouter(
   // segment boundaries, so "/api" never captures "/apis".
   const ordered = [...config.routes].sort((a, b) => b.path.length - a.path.length);
   for (const route of ordered) {
-    const policy = buildRoutePolicy(route, keys, options.redis, config.jwt);
+    const policy = buildRoutePolicy(route, keys, options.redis, config.jwt, options.overrides);
     policies.set(route.id, policy);
     router.use(
       route.path,

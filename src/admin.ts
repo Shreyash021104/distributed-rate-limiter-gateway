@@ -6,6 +6,17 @@ import { isInspectable, type BudgetSnapshot, type InspectableLimiter } from "./l
 import { adminRequestsTotal } from "./metrics.js";
 import { DEFAULT_TIER, type RoutePolicy } from "./routePolicy.js";
 import { ADMIN_APP_CSS, ADMIN_APP_JS, ADMIN_PAGE_HTML } from "./adminPage.js";
+import {
+  cleanReason,
+  MAX_DURATION_SECONDS,
+  MAX_OVERRIDE_LIMIT,
+  MAX_SLIDING_WINDOW_OVERRIDE,
+  MAX_WINDOW_SECONDS,
+  MIN_DURATION_SECONDS,
+  overrideField,
+  type Override,
+  type OverrideStore,
+} from "./overrides.js";
 
 // The operator console. The question it answers is the one every rate
 // limiter eventually gets asked by a support ticket: "customer X says they
@@ -53,9 +64,14 @@ export interface AdminOptions {
   redisStatus: () => string;
   /** The live policy, read per request so a config reload shows up at once. */
   view: () => AdminView;
+  /** Temporary per-client overrides, shared with the request path. */
+  overrides: OverrideStore;
 }
 
-type Action = "overview" | "clients" | "budget" | "reset";
+type Action = "overview" | "clients" | "budget" | "reset" | "overrides" | "override_set" | "override_remove";
+
+/** At most this many overrides at once: each is in every replica's memory and its own (limit, window) limiter. */
+export const MAX_ACTIVE_OVERRIDES = 1000;
 
 class BadRequest extends Error {
   constructor(
@@ -170,7 +186,25 @@ function resolveTarget(view: AdminView, routeId: string, input: Record<string, u
   return { route, policy, tier, client };
 }
 
-function budgetJson(target: Target, snapshot: BudgetSnapshot, config: GatewayConfig) {
+function overrideJson(o: Override, config: GatewayConfig, now = Date.now()) {
+  return {
+    route: o.route,
+    tier: o.tier,
+    client: o.client,
+    label: describeClient(o.client, config),
+    limit: o.limit,
+    windowSeconds: o.windowSeconds,
+    blocked: o.limit === 0,
+    expiresAt: new Date(o.expiresAt).toISOString(),
+    expiresInMs: Math.max(0, o.expiresAt - now),
+    createdAt: new Date(o.createdAt).toISOString(),
+    reason: o.reason,
+    setBy: o.setBy,
+    routeExists: config.routes.some((r) => r.id === o.route),
+  };
+}
+
+function budgetJson(target: Target, snapshot: BudgetSnapshot, config: GatewayConfig, override?: Override) {
   return {
     route: target.route.id,
     tier: target.tier,
@@ -178,7 +212,52 @@ function budgetJson(target: Target, snapshot: BudgetSnapshot, config: GatewayCon
     label: describeClient(target.client, config),
     ...snapshot,
     limited: snapshot.remaining < 1,
+    ...(override ? { override: overrideJson(override, config) } : {}),
   };
+}
+
+/**
+ * A client's budget as the request path would see it: under its override's
+ * limit when one is active. A blocked client has no budget until the
+ * override expires, whatever Redis holds.
+ */
+async function peekBudgets(
+  policy: RoutePolicy,
+  tier: string,
+  keys: string[],
+  overrides: OverrideStore
+): Promise<Array<{ snapshot: BudgetSnapshot; override?: Override }>> {
+  const now = Date.now();
+  const results: Array<{ snapshot: BudgetSnapshot; override?: Override } | undefined> = new Array(keys.length);
+  const plain: number[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const override = overrides.get(keys[i]!, now);
+    if (!override) {
+      plain.push(i);
+      continue;
+    }
+    if (override.limit === 0) {
+      const wait = override.expiresAt - now;
+      results[i] = { snapshot: { limit: 0, remaining: 0, retryAfterMs: wait, resetMs: wait, tracked: true }, override };
+      continue;
+    }
+    const limiter = policy.overrides?.limiterFor(override);
+    if (!limiter || !isInspectable(limiter)) throw new BadRequest("This route's limiter cannot be inspected", 500);
+    const [snapshot] = await limiter.peekMany([keys[i]!]);
+    results[i] = { snapshot: snapshot!, override };
+  }
+  if (plain.length) {
+    const snapshots = await limiterFor(policy, tier).peekMany(plain.map((i) => keys[i]!));
+    plain.forEach((i, n) => (results[i] = { snapshot: snapshots[n]! }));
+  }
+  return results as Array<{ snapshot: BudgetSnapshot; override?: Override }>;
+}
+
+function integerIn(name: string, value: unknown, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new BadRequest(`"${name}" must be a whole number from ${min} to ${max}`);
+  }
+  return value;
 }
 
 export function createAdminRouter(options: AdminOptions): Router {
@@ -232,7 +311,7 @@ export function createAdminRouter(options: AdminOptions): Router {
       } catch (err) {
         if (err instanceof BadRequest) {
           adminRequestsTotal.inc({ action, result: "invalid" });
-          const error = err.status === 404 ? "Not Found" : err.status >= 500 ? "Internal Server Error" : "Bad Request";
+          const error = err.status === 404 ? "Not Found" : err.status === 409 ? "Conflict" : err.status >= 500 ? "Internal Server Error" : "Bad Request";
           res.status(err.status).json({ error, message: err.message });
           return;
         }
@@ -297,15 +376,17 @@ export function createAdminRouter(options: AdminOptions): Router {
       }
       const clients: Array<ReturnType<typeof budgetJson>> = [];
       for (const [tier, keys] of byTier) {
-        const snapshots = await limiterFor(policy, tier).peekMany(keys);
-        snapshots.forEach((snapshot, i) => {
+        const budgets = await peekBudgets(policy, tier, keys, options.overrides);
+        budgets.forEach(({ snapshot, override }, i) => {
           if (!snapshot.tracked) return;
           const client = keys[i]!.slice(prefix.length + tier.length + 1);
-          clients.push(budgetJson({ route, policy, tier, client }, snapshot, view.config));
+          clients.push(budgetJson({ route, policy, tier, client }, snapshot, view.config, override));
         });
       }
-      // Most constrained first: that is who the support ticket is about.
-      clients.sort((a, b) => a.remaining / a.limit - b.remaining / b.limit || b.resetMs - a.resetMs);
+      // Most constrained first: that is who the support ticket is about. A
+      // blocked client (limit 0) counts as fully spent.
+      const used = (c: { remaining: number; limit: number }) => (c.limit > 0 ? c.remaining / c.limit : 0);
+      clients.sort((a, b) => used(a) - used(b) || b.resetMs - a.resetMs);
       return {
         route: route.id,
         mode: route.mode,
@@ -323,10 +404,10 @@ export function createAdminRouter(options: AdminOptions): Router {
     api("budget", async (req) => {
       const view = options.view();
       const target = resolveTarget(view, String(req.params.route), req.query as Record<string, unknown>);
-      const [snapshot] = await limiterFor(target.policy, target.tier).peekMany([
+      const [budget] = await peekBudgets(target.policy, target.tier, [
         `${target.route.id}:${target.tier}:${target.client}`,
-      ]);
-      return budgetJson(target, snapshot!, view.config);
+      ], options.overrides);
+      return budgetJson(target, budget!.snapshot, view.config, budget!.override);
     })
   );
 
@@ -349,8 +430,117 @@ export function createAdminRouter(options: AdminOptions): Router {
         `[admin] budget reset: route=${target.route.id} tier=${target.tier} ` +
           `client=${describeClient(target.client, view.config)} (${deleted ? "state deleted" : "already full"})`
       );
-      const [snapshot] = await limiter.peekMany([key]);
-      return { reset: deleted > 0, ...budgetJson(target, snapshot!, view.config) };
+      const [budget] = await peekBudgets(target.policy, target.tier, [key], options.overrides);
+      return { reset: deleted > 0, ...budgetJson(target, budget!.snapshot, view.config, budget!.override) };
+    })
+  );
+
+  // Temporary overrides. Every override expires (1 minute to 30 days), so a
+  // limit raised for one incident cannot quietly become permanent policy.
+  router.get(
+    "/api/overrides",
+    api("overrides", async () => {
+      const view = options.view();
+      const list = await options.overrides.list();
+      return { overrides: list.map((o) => overrideJson(o, view.config)) };
+    })
+  );
+
+  router.put(
+    "/api/routes/:route/overrides",
+    gate("override_set"),
+    express.json({ limit: "4kb" }),
+    api("override_set", async (req) => {
+      const view = options.view();
+      if (typeof req.body !== "object" || req.body === null) {
+        throw new BadRequest(
+          `send a JSON body like {"apiKey": "acme", "limit": 200, "durationSeconds": 86400, "reason": "backfill"}`
+        );
+      }
+      const body = req.body as Record<string, unknown>;
+      const target = resolveTarget(view, String(req.params.route), body);
+      const maxLimit = target.route.algorithm === "sliding-window" ? MAX_SLIDING_WINDOW_OVERRIDE : MAX_OVERRIDE_LIMIT;
+      if (target.route.algorithm === "sliding-window" && typeof body.limit === "number" && body.limit > maxLimit) {
+        throw new BadRequest(
+          `"limit" on a sliding-window route is capped at ${maxLimit}: the log keeps one entry per request ` +
+            `(about 145 bytes each), so one client at ${body.limit} could hold ${Math.round((body.limit * 145) / 1e6)} MB`
+        );
+      }
+      const limit = integerIn("limit", body.limit, 0, maxLimit);
+      const tierWindow = target.route.tiers[target.tier]?.windowSeconds ?? target.route.windowSeconds;
+      const windowSeconds =
+        body.windowSeconds === undefined ? tierWindow : integerIn("windowSeconds", body.windowSeconds, 1, MAX_WINDOW_SECONDS);
+      const durationSeconds = integerIn("durationSeconds", body.durationSeconds, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS);
+      let reason: string;
+      try {
+        reason = cleanReason(body.reason);
+      } catch (err) {
+        throw new BadRequest((err as Error).message);
+      }
+      const field = overrideField({ route: target.route.id, tier: target.tier, client: target.client });
+      const active = await options.overrides.list();
+      if (active.length >= MAX_ACTIVE_OVERRIDES && !active.some((o) => overrideField(o) === field)) {
+        throw new BadRequest(
+          `${MAX_ACTIVE_OVERRIDES} overrides are already active; remove one, or move a long-lived limit into the config file`,
+          409
+        );
+      }
+      const now = Date.now();
+      const override: Override = {
+        route: target.route.id,
+        tier: target.tier,
+        client: target.client,
+        limit,
+        windowSeconds,
+        expiresAt: now + durationSeconds * 1000,
+        createdAt: now,
+        reason,
+        setBy: options.instanceId,
+      };
+      if (body.resetBudget !== undefined && typeof body.resetBudget !== "boolean") {
+        throw new BadRequest(`"resetBudget" must be true or false`);
+      }
+      const { replaced } = await options.overrides.set(override);
+      // Raising a limit keeps what the client already spent (same Redis key),
+      // so a throttled customer would still wait for a refill. resetBudget
+      // gives them a full budget under the new limit straight away.
+      const reset = body.resetBudget === true && limit > 0 ? (await limiterFor(target.policy, target.tier).reset(field)) > 0 : false;
+      // Audit line: an override changes who gets through, so it must be
+      // findable in the logs afterwards, with the reason the operator gave.
+      console.log(
+        `[admin] override ${replaced ? "replaced" : "set"}: route=${target.route.id} tier=${target.tier} ` +
+          `client=${describeClient(target.client, view.config)} ` +
+          `${limit === 0 ? "BLOCKED" : `limit=${limit}/${windowSeconds}s`} for ${durationSeconds}s` +
+          (reason ? ` reason=${JSON.stringify(reason)}` : "") +
+          (reset ? " (budget reset)" : "")
+      );
+      return { replaced, reset, override: overrideJson(override, view.config, now) };
+    })
+  );
+
+  router.delete(
+    "/api/routes/:route/overrides",
+    api("override_remove", async (req) => {
+      const view = options.view();
+      const routeId = String(req.params.route);
+      const query = req.query as Record<string, unknown>;
+      let target: { route: string; tier: string; client: string };
+      if (!view.config.routes.some((r) => r.id === routeId)) {
+        // The route may have been removed from the config while its override
+        // was still active; allow cleaning it up by its exact identity.
+        const tier = typeof query.tier === "string" && query.tier !== "" ? query.tier : DEFAULT_TIER;
+        if (typeof query.client !== "string" || query.client === "") throw new BadRequest(`"client" is required`);
+        target = { route: routeId, tier, client: query.client };
+      } else {
+        const resolved = resolveTarget(view, routeId, query);
+        target = { route: resolved.route.id, tier: resolved.tier, client: resolved.client };
+      }
+      const removed = await options.overrides.remove(target);
+      console.log(
+        `[admin] override removed: route=${target.route} tier=${target.tier} ` +
+          `client=${describeClient(target.client, view.config)} (${removed ? "was active" : "none found"})`
+      );
+      return { removed, route: target.route, tier: target.tier, client: target.client };
     })
   );
 

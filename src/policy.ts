@@ -6,6 +6,7 @@ import { DEFAULT_TIER, type RoutePolicy } from "./routePolicy.js";
 import { TokenBucketLimiter } from "./limiters/tokenBucket.js";
 import { SlidingWindowLimiter } from "./limiters/slidingWindow.js";
 import { FixedWindowLimiter } from "./limiters/fixedWindow.js";
+import type { OverrideStore } from "./overrides.js";
 
 export { DEFAULT_TIER, policyFromLimiter, type RoutePolicy } from "./routePolicy.js";
 
@@ -63,7 +64,8 @@ export function buildRoutePolicy(
   route: RouteConfig,
   keys: ApiKeyIndex,
   client?: RedisClient,
-  jwt?: JwtSettings
+  jwt?: JwtSettings,
+  overrides?: OverrideStore
 ): RoutePolicy {
   const base = createLimiter(route.algorithm, route.limit, route.windowSeconds, client);
   const byTier = new Map<string, Limiter>();
@@ -72,6 +74,11 @@ export function buildRoutePolicy(
   }
   const jwtTiers = new Set(jwt?.summary.tiers ?? []);
   const tierLimiters = new Map<string, Limiter>([[DEFAULT_TIER, base], ...byTier]);
+  // Limiters for overrides, built on first use and kept for the life of this
+  // policy (a config reload builds a new policy, so a changed algorithm gets
+  // fresh ones). Bounded by the number of distinct (limit, window) pairs
+  // among overrides, which the console caps.
+  const overrideLimiters = new Map<string, Limiter>();
   return {
     routeId: route.id,
     algorithm: route.algorithm,
@@ -81,6 +88,22 @@ export function buildRoutePolicy(
     limitBy: route.limitBy,
     requireIdentity: route.requireIdentity,
     tierLimiters,
+    ...(overrides
+      ? {
+          overrides: {
+            lookup: (key: string) => overrides.get(key),
+            limiterFor(override) {
+              const id = `${override.limit}/${override.windowSeconds}`;
+              let limiter = overrideLimiters.get(id);
+              if (!limiter) {
+                limiter = createLimiter(route.algorithm, override.limit, override.windowSeconds, client);
+                overrideLimiters.set(id, limiter);
+              }
+              return limiter;
+            },
+          } satisfies RoutePolicy["overrides"],
+        }
+      : {}),
     ...(route.limitBy.type === "jwt" && jwt
       ? {
           jwt: {

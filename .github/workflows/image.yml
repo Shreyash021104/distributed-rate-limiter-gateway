@@ -24,8 +24,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The Dockerfile's base image (the Docker Official node image) is
+      # pulled from its Amazon ECR Public mirror and tagged with the name the
+      # Dockerfile uses, so this check does not depend on anonymous Docker Hub
+      # pulls, which shared runners were refused (429) on 2026-12-16. The
+      # Dockerfile itself is unchanged, so Dependabot keeps tracking it.
+      - name: Pre-pull the base image from the ECR Public mirror
+        run: |
+          BASE=$(awk '/^FROM/ {print $2; exit}' Dockerfile)
+          for i in 1 2 3; do docker pull "public.ecr.aws/docker/library/$BASE" && break; sleep 10; done
+          docker tag "public.ecr.aws/docker/library/$BASE" "$BASE"
       - name: Build image (no push)
-        run: docker build -t gateway:ci .
+        run: docker build --pull=false -t gateway:ci .
       - name: Smoke test the image
         run: |
           docker run -d --name gw -p 8080:8080 -e REDIS_URL=redis://127.0.0.1:1 gateway:ci

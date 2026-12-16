@@ -129,12 +129,36 @@ export const jwksKeys = new client.Gauge({
 
 /**
  * Calls to the admin API at /_admin/api, by action (overview, clients,
- * budget, reset) and result (ok, unauthorized, invalid, error). Alert on any
+ * budget, reset, overrides, override_set, override_remove) and result (ok, unauthorized, invalid, error). Alert on any
  * "unauthorized": nobody but an operator should even know the path.
  */
 export const adminRequestsTotal = new client.Counter({
   name: "gateway_admin_requests_total",
   help: "Admin API calls, by action and result",
   labelNames: ["action", "result"] as const,
+  registers: [registry],
+});
+
+/**
+ * Temporary per-client overrides this replica is applying. Compare across
+ * replicas: they should agree within milliseconds of a change (pub/sub), or
+ * at worst within the reconcile interval.
+ */
+export const overridesActive = new client.Gauge({
+  name: "gateway_rate_limit_overrides_active",
+  help: "Temporary per-client rate-limit overrides currently held by this instance",
+  registers: [registry],
+});
+
+/**
+ * Requests decided under a temporary override, by route and kind: "custom"
+ * (a raised or lowered limit) or "blocked" (limit 0, answered 429 without
+ * touching Redis). The request is also counted in gateway_requests_total as
+ * usual, so existing dashboards keep adding up.
+ */
+export const overrideRequestsTotal = new client.Counter({
+  name: "gateway_override_requests_total",
+  help: "Requests decided under a temporary per-client override, by route and kind (custom, blocked)",
+  labelNames: ["route", "kind"] as const,
   registers: [registry],
 });

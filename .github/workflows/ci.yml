@@ -17,7 +17,10 @@ jobs:
 
     services:
       redis:
-        image: redis:7-alpine
+        # The Docker Official Image, pulled from its Amazon ECR Public mirror.
+        # Anonymous pulls from Docker Hub on shared runners were refused with
+        # "429 Too Many Requests" on 2026-12-16 and failed every CI run.
+        image: public.ecr.aws/docker/library/redis:7-alpine
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -84,6 +87,8 @@ jobs:
       # the admin console and the misconfiguration guard all hold on it.
       - name: Start a 3-master Redis Cluster
         run: sh scripts/start-redis-cluster.sh
+        env:
+          REDIS_IMAGE: public.ecr.aws/docker/library/redis:7-alpine
 
       - name: Redis Cluster tests (limiters, cross-slot reads, admin console)
         run: npm run test:cluster
