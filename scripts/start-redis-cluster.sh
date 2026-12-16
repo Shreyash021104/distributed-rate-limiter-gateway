@@ -5,7 +5,8 @@
 # it is a test fixture, not a deployment.
 #
 # Uses a local redis-server when one is installed, otherwise Docker
-# (redis:7-alpine with host networking, which is what CI uses).
+# (redis:7-alpine with host networking, which is what CI uses; CI sets
+# REDIS_IMAGE to the same image from its ECR Public mirror).
 #
 #   sh scripts/start-redis-cluster.sh          # start
 #   sh scripts/start-redis-cluster.sh stop     # stop and clean up
@@ -14,7 +15,7 @@ set -eu
 
 PORTS="7000 7001 7002"
 DIR="${TMPDIR:-/tmp}/gateway-redis-cluster"
-IMAGE="redis:7-alpine"
+IMAGE="${REDIS_IMAGE:-redis:7-alpine}"
 
 use_docker() { ! command -v redis-server >/dev/null 2>&1; }
 
