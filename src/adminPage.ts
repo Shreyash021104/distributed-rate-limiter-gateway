@@ -46,6 +46,37 @@ export const ADMIN_PAGE_HTML = `<!doctype html>
       </div>
     </div>
 
+    <div class="card" id="keys-card" hidden>
+      <div class="row">
+        <h2>API keys</h2>
+        <span id="keys-count" class="muted"></span>
+      </div>
+      <p class="muted">Issue a key to a customer, move it to another tier, or revoke it. Every replica accepts or rejects it within milliseconds; no config edit or reload.</p>
+      <form id="key-form" class="key-form">
+        <input id="key-name" placeholder="Name, e.g. acme-production" maxlength="64" required>
+        <select id="key-tier" title="Tier: which limits the key gets on each route"></select>
+        <select id="key-expiry" title="When the key stops working">
+          <option value="">Never expires</option>
+          <option value="30">Expires in 30 days</option>
+          <option value="90">Expires in 90 days</option>
+          <option value="365">Expires in 1 year</option>
+        </select>
+        <input id="key-note" class="reason" placeholder="Note (optional)" maxlength="200">
+        <button type="submit">Issue key</button>
+      </form>
+      <div id="key-issued" class="issued" hidden>
+        <strong>Copy this key now. It will not be shown again.</strong>
+        <div class="row"><code id="key-secret"></code><button id="key-copy" type="button">Copy</button></div>
+        <p id="key-issued-meta" class="muted"></p>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Name</th><th>Tier</th><th>Created</th><th>Expires</th><th>Note</th><th></th></tr></thead>
+          <tbody id="keys"></tbody>
+        </table>
+      </div>
+    </div>
+
     <div class="card">
       <h2>Temporary overrides</h2>
       <p class="muted">A different limit for one client on one route, or a block, that expires on its own. Set one from a client lookup below. Every replica applies it within milliseconds.</p>
@@ -132,6 +163,11 @@ button:disabled { opacity: .5; cursor: default; }
 .override-form { margin-top: 10px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 6px; align-items: center; }
 .override-form input.num { flex: 0 1 110px; }
 .override-form input.reason { flex: 1 1 200px; }
+.key-form { margin-bottom: 12px; }
+.key-form input.reason { flex: 1 1 200px; }
+.issued { margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--ok); border-radius: 6px; }
+.issued code { font-size: 13px; word-break: break-all; white-space: normal; }
+.badge.config { color: var(--muted); }
 .result { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 `;
 
@@ -402,6 +438,104 @@ export const ADMIN_APP_JS = `"use strict";
     }).catch(function (e) { showError(e.message); });
   }
 
+  function dateText(iso) {
+    return iso ? iso.slice(0, 10) : "";
+  }
+
+  function tierSelect(tiers, current) {
+    var select = el("select");
+    tiers.forEach(function (t) {
+      var opt = el("option", t === "default" ? "default (route limit)" : t);
+      opt.value = t;
+      if (t === current) opt.selected = true;
+      select.appendChild(opt);
+    });
+    if (tiers.indexOf(current) < 0) {
+      var missing = el("option", current + " (not in config)");
+      missing.value = current; missing.selected = true; missing.disabled = true;
+      select.appendChild(missing);
+    }
+    return select;
+  }
+
+  // The API keys card: issue, move between tiers, revoke. Keys from the
+  // config file are listed too, read-only, so the operator sees every key
+  // the gateway accepts in one table.
+  function loadKeys() {
+    if (!state.overview || !state.overview.keyIssuing) return Promise.resolve();
+    return call("GET", "/keys").then(function (data) {
+      $("keys-card").hidden = false;
+      $("keys-count").textContent = data.managed + " issued (max " + data.max + ")";
+      var issueTier = $("key-tier");
+      var chosen = issueTier.value;
+      issueTier.textContent = "";
+      data.tiers.forEach(function (t) {
+        var opt = el("option", "tier: " + (t === "default" ? "default (route limit)" : t));
+        opt.value = t;
+        if (t === chosen) opt.selected = true;
+        issueTier.appendChild(opt);
+      });
+      var body = $("keys");
+      body.textContent = "";
+      if (data.keys.length === 0) {
+        var empty = el("tr");
+        var cell = el("td", "No API keys yet. Issue one above.", "muted");
+        cell.colSpan = 6;
+        empty.appendChild(cell);
+        body.appendChild(empty);
+      }
+      data.keys.forEach(function (k) {
+        var tr = el("tr");
+        var who = el("td");
+        who.appendChild(el("div", k.name));
+        who.appendChild(el("code", k.sha256Prefix + "\u2026", "muted"));
+        if (k.source === "config") { who.appendChild(document.createTextNode(" ")); who.appendChild(el("span", "config file", "badge config")); }
+        tr.appendChild(who);
+        var tierCell = el("td");
+        if (k.source === "config") {
+          tierCell.textContent = k.tier;
+        } else {
+          var select = tierSelect(data.tiers, k.tier);
+          select.addEventListener("change", function () {
+            if (!window.confirm("Move " + k.name + " to tier " + select.value + "? It starts on that tier's limits at once.")) { select.value = k.tier; return; }
+            select.disabled = true;
+            call("PATCH", "/keys/" + k.id, { tier: select.value })
+              .then(function () { showError(""); return refreshOverview(); })
+              .catch(function (e) { showError(e.message); select.disabled = false; select.value = k.tier; });
+          });
+          tierCell.appendChild(select);
+        }
+        tr.appendChild(tierCell);
+        tr.appendChild(el("td", k.source === "config" ? "" : dateText(k.createdAt)));
+        tr.appendChild(el("td", k.source === "config" ? "" : k.expiresAt ? "in " + seconds(k.expiresInMs) : "never"));
+        tr.appendChild(el("td", k.note || "", "muted"));
+        var actions = el("td");
+        if (k.source !== "config") {
+          var revoke = el("button", "Revoke");
+          revoke.type = "button";
+          revoke.addEventListener("click", function () {
+            if (!window.confirm("Revoke " + k.name + "? Requests with this key are rejected on every replica within moments. This cannot be undone.")) return;
+            revoke.disabled = true;
+            call("DELETE", "/keys/" + k.id)
+              .then(function () { showError(""); return refreshOverview(); })
+              .catch(function (e) { showError(e.message); revoke.disabled = false; });
+          });
+          actions.appendChild(revoke);
+        }
+        tr.appendChild(actions);
+        body.appendChild(tr);
+      });
+    }).catch(function (e) { showError(e.message); });
+  }
+
+  function refreshOverview() {
+    return call("GET", "/overview").then(function (overview) {
+      state.overview = overview;
+      renderOverview();
+      return loadKeys();
+    });
+  }
+
   function selectRoute(id) {
     state.route = id;
     $("route-panel").hidden = false;
@@ -426,6 +560,7 @@ export const ADMIN_APP_JS = `"use strict";
       renderOverview();
       if (overview.routes.length && !state.route) selectRoute(overview.routes[0].id);
       loadOverrides();
+      loadKeys();
       if (!state.timer) state.timer = setInterval(tick, 3000);
     });
   }
@@ -438,6 +573,8 @@ export const ADMIN_APP_JS = `"use strict";
     $("app").hidden = true;
     $("login").hidden = false;
     $("meta").textContent = "Not connected";
+    $("key-secret").textContent = "";
+    $("key-issued").hidden = true;
   }
 
   $("login-form").addEventListener("submit", function (event) {
@@ -445,6 +582,26 @@ export const ADMIN_APP_JS = `"use strict";
     connect($("token").value.trim()).catch(function (e) { showError(e.message); });
   });
   $("logout").addEventListener("click", disconnect);
+  $("key-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var expiry = $("key-expiry").value;
+    var payload = { name: $("key-name").value.trim(), tier: $("key-tier").value, note: $("key-note").value };
+    if (expiry) payload.expiresInDays = Number(expiry);
+    call("POST", "/keys", payload).then(function (created) {
+      showError("");
+      $("key-secret").textContent = created.key;
+      $("key-issued-meta").textContent = created.name + " \u00b7 tier " + created.tier + " \u00b7 " +
+        (created.expiresAt ? "expires " + dateText(created.expiresAt) : "never expires") + " \u00b7 send it as the X-API-Key header";
+      $("key-issued").hidden = false;
+      $("key-name").value = ""; $("key-note").value = "";
+      return refreshOverview();
+    }).catch(function (e) { showError(e.message); });
+  });
+  $("key-copy").addEventListener("click", function () {
+    var text = $("key-secret").textContent;
+    var done = function () { $("key-copy").textContent = "Copied"; setTimeout(function () { $("key-copy").textContent = "Copy"; }, 1500); };
+    if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, function () {});
+  });
   $("lookup-form").addEventListener("submit", function (event) {
     event.preventDefault();
     var key = $("lookup-key").value;

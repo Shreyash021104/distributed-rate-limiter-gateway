@@ -1,11 +1,12 @@
 {
-  "_comment": "Route policy for the gateway. Point GATEWAY_CONFIG at a copy of this file. Longest path prefix wins. API keys are stored as SHA-256 only: generate with `npm run hash-key -- <key>`. The two keys below are the public demo keys 'demo-pro' and 'demo-partner'; replace them before exposing the gateway to anything real. Edits to this file are applied live on SIGHUP, or automatically when GATEWAY_CONFIG_WATCH=true; an invalid edit is refused and the previous policy keeps running.",
+  "_comment": "Route policy for the gateway. Point GATEWAY_CONFIG at a copy of this file. Longest path prefix wins. API keys are stored as SHA-256 only: generate with `npm run hash-key -- <key>`. The two keys below are the public demo keys 'demo-pro' and 'demo-partner'; replace them before exposing the gateway to anything real. For real customers, issue keys from the admin console (/_admin, API keys card) instead: \"apiKeyTiers\" lists the tiers those keys may be given, and the plaintext is shown once and never stored. Edits to this file are applied live on SIGHUP, or automatically when GATEWAY_CONFIG_WATCH=true; an invalid edit is refused and the previous policy keeps running.",
   "defaults": {
     "algorithm": "sliding-window",
     "limit": 20,
     "windowSeconds": 10,
     "failMode": "open"
   },
+  "apiKeyTiers": ["free", "pro"],
   "jwt": {
     "_comment": "Verifies bearer tokens for routes with limitBy jwtClaim. The HMAC secret is read from the env var named here, never from this file (docker compose sets a demo value). With an identity provider, use \"algorithms\": [\"RS256\"] and \"publicKeyFiles\": [\"idp-public.pem\"] instead. Mint a demo token with: npm run make-jwt -- sub=alice plan=pro",
     "algorithms": ["HS256"],
@@ -25,6 +26,7 @@
       "limit": 5,
       "windowSeconds": 60,
       "tiers": {
+        "free": { "limit": 10 },
         "pro": { "limit": 100 },
         "partner": { "limit": 1000 }
       }
