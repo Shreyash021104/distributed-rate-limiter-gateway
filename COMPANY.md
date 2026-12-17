@@ -15,8 +15,9 @@ fetched from your identity provider's JWKS), and a
 fail-open or fail-closed choice per route, from one JSON file you can change
 live and try in shadow mode first. Works on one Redis or a Redis Cluster
 (managed cluster mode included), proven in CI on both. An operator console
-shows who is limited, resets budgets, and sets temporary per-client limits or
-blocks that expire on their own.
+shows who is limited, resets budgets, sets temporary per-client limits or
+blocks that expire on their own, and issues, re-tiers and revokes customers'
+API keys without a deploy.
 
 **Problem.** In-process rate limiters (the default in most frameworks) give
 each instance its own counter, so 3 replicas means 3x the limit. Fixing that
@@ -42,6 +43,7 @@ and per-customer limits without running a full API management platform.
 | Kong (open source) vs Tyk: reading and resetting a client's limit | Kong users asking for an endpoint to see whether a consumer is limited were told "There is no such option" [22]; reading usage meant response headers or a database table [23]. Tyk documents a reset endpoint and a "Reset Quota" button [24] | `/_admin` console and API in the MIT core: clients most limited first, a lookup that spends nothing, and reset. |
 | envoyproxy/ratelimit and rate-limit-redis on Redis Cluster | envoyproxy/ratelimit has `REDIS_TYPE` single, sentinel or cluster [2][25]; rate-limit-redis added a separate `sendCommandCluster` option for node-redis clusters [26] | One env var (`REDIS_CLUSTER_NODES`), and a guard that refuses a cluster node behind `REDIS_URL` instead of failing open. |
 | Unkey overrides (hosted) vs Kong (open source): one client's limit | Unkey stores per-identifier overrides; setting one "takes up to about a minute to apply everywhere" and removal is manual ("delete the override when the incident ends") [30]. A Kong user asked in 2019 for a way "To temporarily rate limit a user/ip that is misbehaving", with no answer in the thread [29] | Temporary overrides in the MIT core: every one expires on its own, reaches other replicas by pub/sub (2.7 to 6.8 ms measured), and costs the request path no Redis call. |
+| Kong (open source) and Unkey (hosted): issuing keys | Kong creates a key-auth credential per consumer with `POST /consumers/{consumer}/key-auth` [34]; a 2023 user asking how to delete one from the admin portal got no answer in the thread [33]. Unkey issues prefixed keys and "stores only a hash" [31] | Issue, re-tier and revoke from the console or API in the MIT core; plaintext shown once, stored nowhere; every replica applies it in 3.6 to 8.5 ms with no Redis call per request. |
 | Zuplo / Unkey (hosted) | Hosted API management with dynamic per-customer limits ("premium customers get higher throughput, free-tier users get a lower ceiling") [4] | Hosted and paid at scale. This is self-hosted, MIT, and the only cost is your Redis. |
 
 ## Business model
@@ -60,24 +62,25 @@ hosted version is not on the roadmap.
 - JWKS (measured 2026-12-15, same machine): the first token after boot waited 26 to 29 ms for a local fetch; later fresh RS256 tokens 36 to 56 us. One fetch per cache period per replica: about 144 a day at the 600 s default. Demo JWKS with one key is 406 bytes. Unknown-kid refetches capped at one per 30 s, because IdP JWKS endpoints are rate limited (Auth0 community thread, June 2026 [20]).
 - Redis Cluster (measured 2026-12-16, local 3 masters, Redis 7.0.15): still one script call per request, routed to the owning master. A console read of N clients is one pipeline per master, not per client. With one master down and no replicas, affected requests fail open in about 165 ms (was 320 ms with ioredis's default retry delays). Managed cluster prices not checked this run.
 - Temporary overrides (measured 2026-12-17, Redis 7.0.15): no extra Redis call per request (in-memory copy per replica); a blocked client costs no Redis call at all. Propagation by pub/sub: 2.7 ms and 6.8 ms in two runs. Background cost: one HGETALL per replica every 30 s, about 86,400 a month, versus about 1.3 million for a 2 s poll. Storage: `MEMORY USAGE` of the hash was 352 B with 1 override and 22,728 B with 100.
+- Issued API keys (measured 2026-12-17, Redis 7.0.15, Xeon 2.3 GHz): no extra Redis call per request; a key check is about 1 us (SHA-256 plus Map lookup). 1,000 keys are 240,552 B in Redis (`MEMORY USAGE`). Background cost: one `HGET` of a version field per replica every 30 s (about 86,400 a month), with a full re-read only after a change. Cross-replica: a new key accepted 4.2 to 8.5 ms, a revoke applied 3.6 to 6.4 ms after the API call returned (two gateway processes, 3 runs).
 - Upstash Redis free tier: 250 MB data, 500K commands per month; pay as you go $0.20 per 100K commands [5]. That is about $2 per million rate-limited requests.
 
-## Leadership status (after 2026-12-17 02:10 meeting)
+## Leadership status (after 2026-12-17 18:10 meeting)
 
 | Seat | Status | Top risk now |
 |---|---|---|
-| CEO | Console is now an incident tool: raise or block one client until a set time. | Still no published release or users. |
-| CPO | Overrides from a client lookup in two clicks, with a reason. | Per-scope limits (roadmap 17) and an "every route" override still missing. |
-| CTO | 191 tests (174 standalone + 17 on a real 3-master cluster) + 6 proof scripts in CI. | Failover with replicas measured only without replicas. |
-| CISO | Overrides always expire (max 30 days), are capped at 1,000, logged with a reason; blocks never touch Redis. 0 audit findings. | Private vulnerability reporting off (Shreyash); client-chosen `{...}` hash tags. |
-| COO | 3 good first issues open (#21 to #23); contributor checklist complete. | Release and 8 Dependabot PRs wait on Shreyash. |
-| CMO | README section with real two-replica output and a new screenshot. | Topics unset; 0 stars; no launch until a release is tagged. |
-| CFO | Pub/sub instead of polling kept overrides at about 86K background reads a month per replica. | No measured monthly cost for a hosted deployment. |
-| GC | No new dependency; competitor docs read only, nothing copied. | Code of conduct contact is an issue, not an email (Shreyash may change). |
+| CEO | A team can now onboard, upgrade and offboard customers' API keys without a deploy. | Still no published release or users. |
+| CPO | Issue a key in one form, shown once with Copy; move tiers from a dropdown; revoke in one click. | Per-scope limits (roadmap 17) and per-key "last used" still missing. |
+| CTO | 206 tests (188 standalone + 18 on a real 3-master cluster) + 6 proof scripts in CI. | Failover with replicas measured only without replicas; a replica booting during a Redis outage knows no issued keys. |
+| CISO | Plaintext keys exist only in the create response; Redis and logs hold the SHA-256; `gwk_` prefix plus checksum makes leaks findable; revoke applies everywhere in ms. 0 audit findings. | Private vulnerability reporting off (Shreyash); client-chosen `{...}` hash tags. |
+| COO | CHANGELOG 1.7.0 ready; 3 good first issues open. | Release and 8 Dependabot PRs wait on Shreyash. |
+| CMO | README section with real two-replica output and a new screenshot; comparison paragraph with sources. | Topics unset (API refused a third time); 0 stars. |
+| CFO | Version-counter reconcile keeps 10,000 keys off the wire every 30 s. | No measured monthly cost for a hosted deployment. |
+| GC | No new dependency; competitor docs read only. | Code of conduct contact is an issue, not an email (Shreyash may change). |
 
 ## Roadmap (prioritised)
 
-1. [ ] First release (now v1.2.0): CHANGELOG.md and version done; tag and GitHub release are Shreyash's click [COO]
+1. [ ] First release (now v1.7.0): CHANGELOG.md and version done; tag and GitHub release are Shreyash's click [COO]
 2. [x] Container image publishing workflow to GHCR, with steps for Shreyash [COO] (2026-12-10)
 3. [x] Hot reload of the route config on SIGHUP or file change, without dropping in-flight requests [CTO] (2026-12-10)
 4. [x] Cost-aware warning at boot and reload for large sliding-window limits [CFO/CTO] (2026-12-10)
@@ -91,7 +94,7 @@ hosted version is not on the roadmap.
 12. [x] Config-driven routes: per-route limits, API-key tiers, required keys, per-route fail mode [CPO/CEO] (2026-12-09)
 13. [x] Patch critical/high dependency advisories, lockfile from npmjs.org [CISO] (2026-12-09)
 14. [x] Shadow mode per route: measure a limit on live traffic before enforcing it [CPO] (2026-12-10)
-15. [ ] Keys from a store (Redis) instead of the file, for thousands of customers [CTO/CPO]
+15. [x] Issue API keys from the console and API (Redis store, shown once, re-tier, revoke, expiry, every replica in ms) [CEO/CPO/CISO] (2026-12-17)
 16. [x] JWKS URL and OIDC discovery: fetch, cache and rotate the issuer's signing keys [CPO/CTO/CISO] (2026-12-15)
 17. [ ] Per-claim limits beyond identity: e.g. a different limit per `scope` or per client app (`azp`) [CPO]
 18. [ ] Token revocation hook (deny list in Redis by `jti`) for compromised tokens [CISO]
@@ -101,6 +104,8 @@ hosted version is not on the roadmap.
 22. [ ] Measure cluster failover with replicas (promote a replica under load) and publish the numbers [CTO]
 23. [ ] Overrides for every route at once ("block this IP everywhere for an hour") [CPO/CISO]
 24. [ ] Use Redis 7.4 field expiry (HEXPIRE) for overrides when available, keeping the Lua path for 7.0 [CTO]
+25. [ ] Per-key "last used" and request counts in the console, without a Redis write per request (batched per replica) [CPO/CFO]
+26. [ ] Self-serve key rotation: issue a replacement and keep the old key valid for a grace period [CISO/CPO]
 
 ## Launch readiness checklist
 
@@ -122,16 +127,18 @@ hosted version is not on the roadmap.
 
 ## Open decisions for Shreyash
 
-- Publish the first release, now v1.6.0 (it includes everything in 1.1.0 to 1.5.0): Releases > Draft a new release > new tag `v1.6.0` on main > paste the 1.6.0 to 1.1.0 sections of CHANGELOG.md > Publish. This runs `.github/workflows/image.yml`, which pushes `ghcr.io/shreyash021104/distributed-rate-limiter-gateway:1.6.0` and `:latest` with the built-in GITHUB_TOKEN (no secret needed). Then, if he wants the image pullable by anyone, open the package (Profile > Packages) > Package settings > Change visibility > Public.
+- Publish the first release, now v1.7.0 (it includes everything in 1.1.0 to 1.6.0): Releases > Draft a new release > new tag `v1.7.0` on main > paste the 1.7.0 to 1.1.0 sections of CHANGELOG.md > Publish. This runs `.github/workflows/image.yml`, which pushes `ghcr.io/shreyash021104/distributed-rate-limiter-gateway:1.7.0` and `:latest` with the built-in GITHUB_TOKEN (no secret needed). Then, if he wants the image pullable by anyone, open the package (Profile > Packages) > Package settings > Change visibility > Public.
 - Review the 8 open Dependabot PRs (#8 to #15). All checks are green; express 5.3, ioredis 6, http-proxy-middleware 4 and the Node 25 base image are major bumps worth reading first.
 - Enable private vulnerability reporting (repo Settings > Code security) so SECURITY.md's primary channel works.
 - Whether the live Render demo should keep tracking `main` (it now serves the config-driven gateway; with no `GATEWAY_CONFIG` set it keeps the old 3 demo routes).
-- Set GitHub topics (repo page > About > gear icon): rate-limiting, api-gateway, redis, lua, nodejs, typescript, distributed-systems, rate-limiter, jwt, jwks. The API write was refused from the automated environment on 2026-12-10 and again on 2026-12-15.
+- Set GitHub topics (repo page > About > gear icon): rate-limiting, api-gateway, redis, lua, nodejs, typescript, distributed-systems, rate-limiter, jwt, api-keys. The API write was refused from the automated environment on 2026-12-10, 2026-12-15 and 2026-12-17.
 - Rewrite and post the LAUNCH.md drafts only when he wants to; nothing has been posted.
 - Optional: CODE_OF_CONDUCT.md's contact line points to "open an issue asking for a private channel"; replace it with an email if he prefers.
 - If the live Render demo tracks main: it gets the console only if `ADMIN_TOKEN` is set there. Leaving it unset keeps `/_admin` a 404, which is the safe default for a public demo.
 
 ## Decision Log
+
+- **2026-12-17 18:10.** Shipped API keys issued from the console and API: create (plaintext shown once, only the SHA-256 stored), change tier, revoke, optional expiry, `apiKeyTiers` in the config; every replica applies a change in 3.6 to 8.5 ms with no Redis call per request. CEO's proposal won; CISO added the `gwk_` prefix and checksum, CFO the version-counter reconcile. CPO's per-scope limits and CTO's failover numbers are next. [Minutes](meetings/2026-12-17-1810.md).
 
 - **2026-12-17 02:10.** Shipped temporary per-client overrides: from the console or `PUT /_admin/api/routes/:id/overrides`, raise or block (`limit: 0`) one client on one route for 1 minute to 30 days, with a reason. Every replica applies it from memory (no Redis call per request), updated by pub/sub, and it expires on its own. COO's proposal won; CFO's objection turned polling into pub/sub; CPO's per-scope limits are next. 3 good first issues opened. [Minutes](meetings/2026-12-17-0210.md).
 
@@ -178,3 +185,7 @@ hosted version is not on the roadmap.
 28. AWS Knowledge Center, CROSSSLOT error: https://aws.amazon.com/premiumsupport/knowledge-center/elasticache-crossslot-keys-error-redis/ ("CROSSSLOT Keys in request don't hash to the same slot"; "keys must be in the same hash slot and not just the same node")
 29. Kong Nation, "Dynamic ratelimiting settings in Kong" (2019-04-29): https://discuss.konghq.com/t/dynamic-ratelimiting-settings-in-kong/3415 ("To temporarily rate limit a user/ip that is misbehaving"; "the rate limit would need to be deleted"; only the question is shown, no reply)
 30. Unkey ratelimit overrides: https://unkey.com/docs/platform/ratelimiting/overrides.md ("Give one identifier or a pattern its own limit without changing code."; "It takes up to about a minute to apply everywhere."; no expiry mentioned; "delete the override when the incident ends")
+31. Unkey keys: https://www.unkey.com/docs/platform/apis/keys.md ("Unkey stores only a hash of it unless recoverable keys have been enabled."; optional prefix; keys can carry rate limits; revocation not described on that page)
+32. GitHub, "Behind GitHub's new authentication token formats" (2021-04-05): https://github.blog/engineering/platform-security/behind-githubs-new-authentication-token-formats/ ("token prefixes are a clear way to make tokens identifiable"; "A checksum virtually eliminates false positives for secret scanning offline.")
+33. Kong Nation, "Question related to kong credentials" (2023-04-27): https://discuss.konghq.com/t/question-related-to-kong-credentials/11454 ("can we delete the access from the admin portal?"; no reply shown)
+34. Kong, creating a consumer credential with the Admin API: https://developer.konghq.com/support/how-can-a-consumer-credential-be-created-with-the-admin-api/ (`POST /consumers/{consumer}/key-auth`; whether keys are stored hashed is not stated on that page)
