@@ -275,6 +275,16 @@ were pointed to the OpenID Connect plugin in Kong's commercial edition.
 Envoy's `jwt_authn` filter fetches `remote_jwks`, but its docs say OpenID
 Connect discovery is not supported ([Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/jwt_authn_filter)).
 
+On issuing API keys: Kong creates a key-auth credential per consumer through
+its Admin API (`POST /consumers/{consumer}/key-auth`,
+[Kong docs](https://developer.konghq.com/support/how-can-a-consumer-credential-be-created-with-the-admin-api/)),
+and a 2023 forum question asking how to delete one from the admin portal shows
+no answer ([Kong Nation](https://discuss.konghq.com/t/question-related-to-kong-credentials/11454)).
+Unkey (hosted) issues keys with a prefix and "stores only a hash of it"
+([Unkey docs](https://www.unkey.com/docs/platform/apis/keys.md)). Here key
+issuing, tier changes and revocation are in the MIT core, self-hosted, and the
+plaintext is shown once and stored nowhere.
+
 On Redis Cluster: envoyproxy/ratelimit has a `REDIS_TYPE=cluster` setting
 ([README](https://github.com/envoyproxy/ratelimit)), and express-rate-limit's
 Redis store added a separate `sendCommandCluster` option for node-redis
@@ -385,7 +395,7 @@ $ curl -s -X POST localhost:8090/_admin/api/routes/search/reset -H "Authorizatio
 
 | Endpoint | What it does |
 |---|---|
-| `GET /_admin/api/overview` | Effective routes, API key names and tiers (hash prefix only), JWT summary, config version |
+| `GET /_admin/api/overview` | Effective routes, API key names and tiers (hash prefix only, config file and issued), JWT summary, config version |
 | `GET /_admin/api/routes/:id/clients?max=50` | Clients with state, most limited first. Scans at most 5,000 Redis keys with `SCAN`, never `KEYS` |
 | `GET /_admin/api/routes/:id/budget?apiKey=<name>` or `?tier=<tier>&client=ip:1.2.3.4` | One client's budget, without spending it |
 | `POST /_admin/api/routes/:id/reset` with `{"apiKey": "<name>"}` or `{"tier": "...", "client": "..."}` | Full budget for that client now |
@@ -459,6 +469,104 @@ How it works, and what it costs:
 | `GET /_admin/api/overrides` | Every active override, with label, expiry and reason |
 | `PUT /_admin/api/routes/:id/overrides` with `{"apiKey": "<name>"}` or `{"tier": "...", "client": "..."}` plus `"limit"`, `"durationSeconds"`, optional `"windowSeconds"`, `"reason"`, `"resetBudget"` | Set or replace one client's override on that route |
 | `DELETE /_admin/api/routes/:id/overrides?apiKey=<name>` or `?tier=<tier>&client=ip:1.2.3.4` | Remove it now |
+
+### Issue API keys to customers, change their tier, revoke them
+
+Until 1.7.0 every API key lived in the config file: generate a secret, run
+`npm run hash-key`, paste the hash, reload. Fine for five internal clients,
+not for a product with sign-ups, and a leaked key stayed valid until someone
+edited the file. Now the console's **API keys** card (or the API below) issues
+a key, moves it to another tier, or revokes it, and every replica applies the
+change within milliseconds.
+
+<p align="center">
+  <img src="docs/admin-api-keys.png" alt="Gateway console API keys card: a form to issue a key with name, tier, expiry and note; a green box showing a newly issued gwk_ key once with a Copy button; a table of keys from the config file and issued keys with tier dropdowns and Revoke buttons" width="100%" />
+  <br>
+  <em>Screenshot of the real console right after issuing a key (a throwaway key on a local Redis).</em>
+</p>
+
+List the tiers issued keys may get in the config file with `"apiKeyTiers"`, and
+give routes limits for them as usual:
+
+```json
+{
+  "apiKeyTiers": ["free", "pro"],
+  "routes": [
+    { "path": "/api/search", "limit": 5, "windowSeconds": 60, "requireApiKey": true,
+      "tiers": { "free": { "limit": 10 }, "pro": { "limit": 100 } } }
+  ]
+}
+```
+
+Real output, two replicas (`gw-a` on 8081, `gw-b` on 8082) on one Redis, with
+`gateway.config.example.json`. The key is issued on `gw-a` and used on `gw-b`:
+
+```
+$ curl -s -X POST localhost:8081/_admin/api/keys -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"name":"acme-production","tier":"free","expiresInDays":90,"note":"signed up from the pricing page"}'
+{"key":"gwk_RVsJf7jCyklnEsHLcGNUVwaHldCXfL4bqlJj",
+ "warning":"This is the only time the key is shown. Store it now; the gateway keeps only its SHA-256.",
+ "id":"389844a09919b2f5","name":"acme-production","tier":"free","source":"managed",
+ "expiresAt":"2027-03-17T12:47:35.221Z","createdBy":"gw-a","note":"signed up from the pricing page",...}
+$ curl -s -o /dev/null -D - localhost:8082/api/search/q -H "X-API-Key: gwk_RVsJf7jCyklnEsHLcGNUVwaHldCXfL4bqlJj"
+HTTP/1.1 200 OK
+RateLimit-Limit: 10
+X-RateLimit-Tier: free
+$ curl -s -X PATCH localhost:8081/_admin/api/keys/389844a09919b2f5 -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" -d '{"tier":"pro"}'
+$ curl -s -o /dev/null -D - localhost:8082/api/search/q -H "X-API-Key: gwk_RVsJf7jCyklnEsHLcGNUVwaHldCXfL4bqlJj"
+HTTP/1.1 200 OK
+RateLimit-Limit: 100
+X-RateLimit-Tier: pro
+```
+
+And in `gw-a`'s log (the key itself is never logged):
+
+```
+[admin] api key issued: name="acme-production" id=389844a09919b2f5 tier=free expires in 90d
+[admin] api key updated: id=389844a09919b2f5 name="acme-production" tier free -> pro
+```
+
+How it works, and what it costs:
+
+- **The plaintext key exists once**, in the response to the call that created
+  it. Redis, the logs, the key list and every other response hold only its
+  SHA-256 (or the first 16 hex characters as the key's public `id`). Lose a
+  key and you issue a new one.
+- **Keys look like `gwk_` plus 36 base62 characters**: 30 random (about 178
+  bits) and a 6-character CRC32 checksum. The prefix makes a leaked key easy to
+  spot and grep for, and the checksum tells a real key from a typo without a
+  lookup. The same idea as GitHub's `ghp_` tokens.
+- **No Redis call per request.** Keys live in one Redis hash (`gw:apikeys`, one
+  slot on a cluster); each replica keeps them in memory and checks a key with
+  the same SHA-256 plus Map lookup it uses for config-file keys (about 1 us,
+  measured). Changes reach the other replicas by pub/sub: a new key was
+  accepted on `gw-b` 4.2 to 8.5 ms after the create call returned, and refused
+  3.6 to 6.4 ms after the revoke returned (3 runs, one machine, each including
+  one HTTP request).
+- **Cheap safety net.** Every `OVERRIDES_RECONCILE_SECONDS` (default 30) each
+  replica reads one counter (`HGET gw:apikeys _v`) and re-reads the whole hash
+  only if it changed. 1,000 keys are about 240 KB in Redis (`MEMORY USAGE`,
+  Redis 7.0.15), so the counter keeps that off the wire every 30 s.
+- **Expiry and tiers.** A key can expire after 1 to 3,650 days; an expired key
+  is refused like an unknown one, with nothing to clean up. Moving a key to a
+  new tier starts it on that tier's limits at once (tiers have separate
+  counters). `default` means each route's own limit. Keys from the config file
+  keep working and are listed read-only; names must be unique across both.
+- At most 10,000 issued keys. `gateway_api_keys_managed` in `/metrics` shows
+  how many each replica holds (they should agree).
+- If Redis is unreachable when a replica **starts**, it knows no issued keys
+  until Redis is back, so `requireApiKey` routes answer 401 to them for that
+  time. A replica that was already running keeps its last copy through an
+  outage.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /_admin/api/keys` | Every key the gateway accepts (config file and issued), tiers you can issue on, count |
+| `POST /_admin/api/keys` with `{"name": "...", "tier": "pro", "expiresInDays": 90, "note": "..."}` | Issue a key; the response is the only place the plaintext appears (201) |
+| `PATCH /_admin/api/keys/:id` with `{"tier": "..."}`, `{"name": "..."}` or `{"note": "..."}` | Change an issued key |
+| `DELETE /_admin/api/keys/:id` | Revoke it on every replica now |
 
 Safety: with no `ADMIN_TOKEN` the console does not exist (`/_admin` is a 404).
 The token is compared in constant time and is never put in a cookie, so other

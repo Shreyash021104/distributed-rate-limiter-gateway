@@ -7,6 +7,37 @@ the first version intended to be tagged (see COMPANY.md, "Open decisions").
 
 ## [Unreleased]
 
+## [1.7.0]
+
+### Added
+- Issue API keys from the admin console and API instead of the config file:
+  `POST /_admin/api/keys` returns a new `gwk_` key once (the gateway stores
+  only its SHA-256), `PATCH /_admin/api/keys/:id` changes its tier, name or
+  note, `DELETE /_admin/api/keys/:id` revokes it, `GET /_admin/api/keys` lists
+  every key the gateway accepts. Optional expiry of 1 to 3,650 days.
+- Every replica applies an issued, changed or revoked key within milliseconds
+  (pub/sub; 3.6 to 8.5 ms measured with two gateway processes) with no extra
+  Redis call per request. The slow safety-net check reads one version counter
+  and re-reads the key hash only when it changed.
+- `gwk_` key format: 30 random base62 characters (about 178 bits) and a
+  6-character CRC32 checksum, so leaked keys are identifiable and typos are
+  caught without a lookup.
+- `"apiKeyTiers"` in the config file: tiers that issued keys may be given,
+  usable in route `tiers` without listing a key in the file.
+- Console: an "API keys" card to issue (key shown once, with Copy), move
+  between tiers, and revoke. Issued keys appear in the lookup dropdown and are
+  named in the clients list and overrides.
+- Metric `gateway_api_keys_managed`; admin actions `keys`, `key_create`,
+  `key_update`, `key_revoke` in `gateway_admin_requests_total`.
+- `test/keys.test.ts` (14 tests, two replicas) and an issued-key test on the
+  real 3-master Redis Cluster in CI.
+
+### Changed
+- `GET /_admin/api/overview` lists issued keys too, and each API key entry has
+  a `source` of `config` or `managed`.
+- `OVERRIDES_RECONCILE_SECONDS` now also sets how often issued keys are
+  re-checked.
+
 ## [1.6.0]
 
 ### Added

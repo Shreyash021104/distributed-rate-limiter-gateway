@@ -24,6 +24,7 @@ import { SlidingWindowLimiter } from "../src/limiters/slidingWindow.js";
 import { FixedWindowLimiter } from "../src/limiters/fixedWindow.js";
 import type { InspectableLimiter } from "../src/limiters/types.js";
 import { OverrideStore } from "../src/overrides.js";
+import { KeyStore } from "../src/keyStore.js";
 
 const raw = process.env.REDIS_CLUSTER_NODES;
 if (!raw) {
@@ -271,6 +272,71 @@ describe("temporary overrides on Redis Cluster", () => {
     } finally {
       await Promise.all([storeA.stop(), storeB.stop()]);
       await cluster.del(hash);
+      second.disconnect();
+    }
+  });
+});
+
+describe("API keys issued from the console on Redis Cluster", () => {
+  it("issue on one replica, use and revoke on another cluster connection", async () => {
+    const upstream = express();
+    upstream.use((_req, res) => res.json({ ok: true }));
+    const upstreamUrl = await listen(upstream);
+    const second = new Cluster(setting.nodes, { enableAutoPipelining: true, redisOptions: { maxRetriesPerRequest: 1 } });
+    await new Promise<void>((resolve) => (second.status === "ready" ? resolve() : second.once("ready", () => resolve())));
+    const hash = `gw:apikeys:cluster:${run}`;
+    const keysA = new KeyStore(cluster, { key: hash, reconcileMs: 3_600_000 });
+    const keysB = new KeyStore(second, { key: hash, reconcileMs: 3_600_000 });
+    await Promise.all([keysA.start(), keysB.start()]);
+    const route = `keys-${run}`;
+    const make = (client: Cluster, keys: KeyStore) =>
+      createGateway({
+        config: parseConfig(
+          {
+            apiKeyTiers: ["pro"],
+            routes: [{ id: route, path: "/k", algorithm: "token-bucket", limit: 2, requireApiKey: true, tiers: { pro: { limit: 4 } }, upstream: upstreamUrl }],
+          },
+          { upstream: upstreamUrl, limit: 2, windowSeconds: 600 }
+        ),
+        instanceId: "cluster-keys",
+        trustProxy: false,
+        upstreamTimeoutMs: 2000,
+        redis: client,
+        isRedisReady: () => true,
+        redisStatus: () => "ready (cluster)",
+        isShuttingDown: () => false,
+        adminToken: TOKEN,
+        keys,
+      });
+    try {
+      const [a, b] = [await listen(make(cluster, keysA)), await listen(make(second, keysB))];
+      const created = await fetch(`${a}/_admin/api/keys`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: `cluster-${run}`, tier: "pro" }),
+      });
+      assert.equal(created.status, 201, await created.clone().text());
+      const { key, id } = (await created.json()) as { key: string; id: string };
+      const start = Date.now();
+      let res = await fetch(`${b}/k/x`, { headers: { "X-API-Key": key } });
+      while (res.status === 401) {
+        assert.ok(Date.now() - start < 2000, "replica B never saw the key");
+        await new Promise((r) => setTimeout(r, 5));
+        res = await fetch(`${b}/k/x`, { headers: { "X-API-Key": key } });
+      }
+      assert.equal(res.headers.get("ratelimit-limit"), "4");
+      const revoked = await fetch(`${a}/_admin/api/keys/${id}`, { method: "DELETE", headers: auth });
+      assert.equal(revoked.status, 200);
+      const stop = Date.now();
+      while ((await fetch(`${b}/k/x`, { headers: { "X-API-Key": key } })).status !== 401) {
+        assert.ok(Date.now() - stop < 2000, "replica B kept accepting a revoked key");
+        await new Promise((r) => setTimeout(r, 5));
+      }
+    } finally {
+      await Promise.all([keysA.stop(), keysB.stop()]);
+      await cluster.del(hash);
+      const left = await Promise.all(cluster.nodes("master").map((n) => n.keys(`*${route}*`)));
+      for (const k of left.flat()) await cluster.del(k);
       second.disconnect();
     }
   });

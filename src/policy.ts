@@ -7,6 +7,7 @@ import { TokenBucketLimiter } from "./limiters/tokenBucket.js";
 import { SlidingWindowLimiter } from "./limiters/slidingWindow.js";
 import { FixedWindowLimiter } from "./limiters/fixedWindow.js";
 import type { OverrideStore } from "./overrides.js";
+import type { KeyStore } from "./keyStore.js";
 
 export { DEFAULT_TIER, policyFromLimiter, type RoutePolicy } from "./routePolicy.js";
 
@@ -25,13 +26,22 @@ export function hashApiKey(apiKey: string): string {
 export class ApiKeyIndex {
   private readonly tiers = new Map<string, string>();
 
-  constructor(entries: ApiKeyEntry[]) {
+  /**
+   * `managed` is the store of keys issued from the admin console. Checked
+   * after the config file's keys, by the same digest, so it costs one more
+   * Map lookup and no Redis call. A key in the file wins if both list it.
+   */
+  constructor(
+    entries: ApiKeyEntry[],
+    private readonly managed?: KeyStore
+  ) {
     for (const entry of entries) this.tiers.set(entry.sha256, entry.tier);
   }
 
   tierFor(apiKey: string | undefined): string | undefined {
     if (!apiKey) return undefined;
-    return this.tiers.get(hashApiKey(apiKey));
+    const sha = hashApiKey(apiKey);
+    return this.tiers.get(sha) ?? this.managed?.get(sha)?.tier;
   }
 
   get size(): number {

@@ -5,6 +5,7 @@ import { createGateway, describeRoutes } from "./gateway.js";
 import { createConfigReloader } from "./configReload.js";
 import { isRedisReady, closeRedis, redisStatus, redis } from "./redis.js";
 import { OverrideStore } from "./overrides.js";
+import { KeyStore } from "./keyStore.js";
 
 // Set as soon as a shutdown signal arrives so /ready can report it before
 // the server stops accepting connections.
@@ -23,6 +24,12 @@ const config = env.gatewayConfig ? loadConfigFile(env.gatewayConfig, defaults) :
 const overrides = new OverrideStore(redis, { reconcileMs: env.overridesReconcileMs });
 void overrides.start();
 
+// API keys issued from the admin console: same mirror-and-notify design, so
+// a key issued or revoked on one replica works (or stops working) on every
+// replica within milliseconds, with no Redis call per request.
+const managedKeys = new KeyStore(redis, { reconcileMs: env.overridesReconcileMs });
+void managedKeys.start();
+
 const app = createGateway({
   config,
   instanceId: env.instanceId,
@@ -33,6 +40,7 @@ const app = createGateway({
   isShuttingDown: () => shuttingDown,
   adminToken: env.adminToken,
   overrides,
+  keys: managedKeys,
 });
 
 for (const warning of config.warnings) console.warn(`[config] warning: ${warning}`);
@@ -97,6 +105,7 @@ function shutdown(signal: string): void {
 
     server.close(async () => {
       await overrides.stop();
+      await managedKeys.stop();
       await closeRedis();
       clearTimeout(force);
       console.log(`[${env.instanceId}] shutdown complete`);

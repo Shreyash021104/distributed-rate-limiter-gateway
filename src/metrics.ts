@@ -129,7 +129,8 @@ export const jwksKeys = new client.Gauge({
 
 /**
  * Calls to the admin API at /_admin/api, by action (overview, clients,
- * budget, reset, overrides, override_set, override_remove) and result (ok, unauthorized, invalid, error). Alert on any
+ * budget, reset, overrides, override_set, override_remove, keys, key_create, key_update,
+ * key_revoke) and result (ok, unauthorized, invalid, error). Alert on any
  * "unauthorized": nobody but an operator should even know the path.
  */
 export const adminRequestsTotal = new client.Counter({
@@ -160,5 +161,16 @@ export const overrideRequestsTotal = new client.Counter({
   name: "gateway_override_requests_total",
   help: "Requests decided under a temporary per-client override, by route and kind (custom, blocked)",
   labelNames: ["route", "kind"] as const,
+  registers: [registry],
+});
+
+/**
+ * API keys issued from the admin console (not the config file) that this
+ * replica holds in memory. Replicas should agree within milliseconds of a
+ * change (pub/sub), or at worst within the reconcile interval.
+ */
+export const managedApiKeys = new client.Gauge({
+  name: "gateway_api_keys_managed",
+  help: "API keys issued from the admin console that this instance currently holds",
   registers: [registry],
 });

@@ -10,6 +10,7 @@ import { rateLimitMiddleware } from "./rateLimitMiddleware.js";
 import { ApiKeyIndex, buildRoutePolicy, type RoutePolicy } from "./policy.js";
 import { ADMIN_PREFIX, createAdminRouter } from "./admin.js";
 import { OverrideStore } from "./overrides.js";
+import { KeyStore } from "./keyStore.js";
 import { redis as defaultRedis } from "./redis.js";
 
 export interface GatewayOptions {
@@ -33,6 +34,12 @@ export interface GatewayOptions {
    * replica applies every override.
    */
   overrides?: OverrideStore;
+  /**
+   * API keys issued from the admin console, shared through Redis. Same
+   * default as overrides: an unsubscribed store that knows the keys this
+   * process issued; index.ts passes a started one.
+   */
+  keys?: KeyStore;
 }
 
 /** The gateway app plus the handle that swaps its route policy at runtime. */
@@ -56,7 +63,8 @@ export function createGateway(options: GatewayOptions): Gateway {
   const { instanceId } = options;
   const app = express() as Gateway;
   const overrides = options.overrides ?? new OverrideStore(options.redis ?? defaultRedis);
-  options = { ...options, overrides };
+  const keys = options.keys ?? new KeyStore(options.redis ?? defaultRedis);
+  options = { ...options, overrides, keys };
 
   // The route table lives in its own Router, held in one variable, so a
   // reload is a single reference swap. A request that has already entered
@@ -149,6 +157,7 @@ export function createGateway(options: GatewayOptions): Gateway {
         redisStatus: options.redisStatus,
         view: () => live,
         overrides,
+        keys,
       })
     );
   }
@@ -181,7 +190,7 @@ function buildRouter(
 ): { router: Router; policies: Map<string, RoutePolicy> } {
   const router = express.Router();
   const policies = new Map<string, RoutePolicy>();
-  const keys = new ApiKeyIndex(config.apiKeys);
+  const keys = new ApiKeyIndex(config.apiKeys, options.keys);
 
   // Longest prefix first, so "/api/search" wins over "/api" no matter what
   // order the config file lists them in. Express matches prefixes on path

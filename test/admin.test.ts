@@ -161,7 +161,7 @@ describe("admin console: reading and resetting budgets", () => {
       body.routes.map((r: { id: string }) => r.id),
       [ORDERS, TENANT, SHADOW]
     );
-    assert.deepEqual(body.apiKeys, [{ name: "pro customer", tier: "pro", sha256Prefix: hashApiKey(PRO_KEY).slice(0, 8) }]);
+    assert.deepEqual(body.apiKeys, [{ name: "pro customer", tier: "pro", sha256Prefix: hashApiKey(PRO_KEY).slice(0, 8), source: "config" }]);
     const text = JSON.stringify(body);
     assert.ok(!text.includes(hashApiKey(PRO_KEY)), "the full key hash is not returned");
     assert.ok(!text.includes(PRO_KEY));

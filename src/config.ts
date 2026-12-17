@@ -117,6 +117,12 @@ export interface ApiKeyEntry {
 export interface GatewayConfig {
   routes: RouteConfig[];
   apiKeys: ApiKeyEntry[];
+  /**
+   * Tiers that API keys issued from the admin console may be given, beyond
+   * the tiers of the file's own apiKeys. Lets a config with no keys in it
+   * still define "free" and "pro" limits for keys issued at runtime.
+   */
+  apiKeyTiers: string[];
   /** Present when the file has a "jwt" section. */
   jwt?: JwtSettings;
   /** Where the config came from, for the startup log. */
@@ -192,6 +198,7 @@ export function demoConfig(defaults: ConfigDefaults): GatewayConfig {
   return {
     routes: [route("tb", "token-bucket"), route("sw", "sliding-window"), route("fw", "fixed-window")],
     apiKeys: [],
+    apiKeyTiers: [],
     source: "built-in demo routes (set GATEWAY_CONFIG to use your own)",
     warnings: [],
   };
@@ -225,7 +232,7 @@ export function parseConfig(
     throw new ConfigError(`${source}: config must be a JSON object with a "routes" array`);
   }
   for (const key of Object.keys(raw)) {
-    if (!["defaults", "routes", "apiKeys", "jwt", "$schema", "_comment"].includes(key)) {
+    if (!["defaults", "routes", "apiKeys", "apiKeyTiers", "jwt", "$schema", "_comment"].includes(key)) {
       problems.push(`unknown top-level field "${key}"`);
     }
   }
@@ -322,6 +329,23 @@ export function parseConfig(
     apiKeys.push({ name, sha256: sha, tier: typeof tier === "string" ? tier : "" });
   });
 
+  // Tiers for keys issued from the admin console (src/keyStore.ts).
+  const apiKeyTiers: string[] = [];
+  if (raw.apiKeyTiers !== undefined) {
+    if (!Array.isArray(raw.apiKeyTiers)) {
+      problems.push(`"apiKeyTiers" must be an array of tier names like ["free", "pro"]`);
+    } else {
+      for (const tier of raw.apiKeyTiers) {
+        if (typeof tier !== "string" || !TIER_PATTERN.test(tier) || tier === "default") {
+          problems.push(`apiKeyTiers contains ${JSON.stringify(tier)}; tier names are lowercase like "pro" and "default" is reserved`);
+        } else if (!apiKeyTiers.includes(tier)) {
+          apiKeyTiers.push(tier);
+          knownTiers.add(tier);
+        }
+      }
+    }
+  }
+
   const jwt = parseJwt(raw.jwt, problems, knownTiers, parseOptions);
 
   if (!Array.isArray(raw.routes) || raw.routes.length === 0) {
@@ -378,7 +402,7 @@ export function parseConfig(
         // A tier no key belongs to is almost always a typo ("Pro" vs "pro"),
         // and its only effect would be paying customers silently getting the
         // free limit.
-        problems.push(`${tw} is not the tier of any entry in apiKeys or listed in jwt.tiers`);
+        problems.push(`${tw} is not the tier of any entry in apiKeys, listed in apiKeyTiers, or listed in jwt.tiers`);
       }
       if (!isObject(tierValue)) {
         problems.push(`${tw} must be an object with "limit" and optionally "windowSeconds"`);
@@ -437,7 +461,7 @@ export function parseConfig(
       );
     }
   }
-  return { routes, apiKeys, ...(jwt ? { jwt } : {}), source, warnings };
+  return { routes, apiKeys, apiKeyTiers, ...(jwt ? { jwt } : {}), source, warnings };
 }
 
 function parseLimitBy(where: string, value: unknown, problems: string[], hasJwt: boolean): LimitBy {
@@ -760,6 +784,6 @@ export function configVersion(config: GatewayConfig): string {
   // The JWT part is the non-secret summary: algorithms, issuer, audience and
   // public key fingerprints. Rotating a public key therefore changes the
   // version; the HMAC secret's value never enters it.
-  const body = JSON.stringify({ routes: config.routes, apiKeys: config.apiKeys, jwt: config.jwt?.summary ?? null });
+  const body = JSON.stringify({ routes: config.routes, apiKeys: config.apiKeys, apiKeyTiers: config.apiKeyTiers, jwt: config.jwt?.summary ?? null });
   return createHash("sha256").update(body).digest("hex").slice(0, 12);
 }

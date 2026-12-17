@@ -17,6 +17,16 @@ import {
   type Override,
   type OverrideStore,
 } from "./overrides.js";
+import {
+  cleanKeyName,
+  generateApiKey,
+  keyId,
+  MAX_KEY_LIFETIME_DAYS,
+  MAX_MANAGED_KEYS,
+  sha256Hex,
+  type KeyStore,
+  type ManagedKey,
+} from "./keyStore.js";
 
 // The operator console. The question it answers is the one every rate
 // limiter eventually gets asked by a support ticket: "customer X says they
@@ -66,9 +76,13 @@ export interface AdminOptions {
   view: () => AdminView;
   /** Temporary per-client overrides, shared with the request path. */
   overrides: OverrideStore;
+  /** API keys issued from the console, shared with the request path. Absent: key issuing is off. */
+  keys?: KeyStore;
 }
 
-type Action = "overview" | "clients" | "budget" | "reset" | "overrides" | "override_set" | "override_remove";
+type Action =
+  | "overview" | "clients" | "budget" | "reset" | "overrides" | "override_set" | "override_remove"
+  | "keys" | "key_create" | "key_update" | "key_revoke";
 
 /** At most this many overrides at once: each is in every replica's memory and its own (limit, window) limiter. */
 export const MAX_ACTIVE_OVERRIDES = 1000;
@@ -100,7 +114,21 @@ function securityHeaders(res: Response, page = false): void {
 
 /** Tier names a client can be counted under on this config: API-key tiers, JWT tiers, default. */
 function knownTiers(config: GatewayConfig): Set<string> {
-  return new Set([DEFAULT_TIER, ...config.apiKeys.map((k) => k.tier), ...(config.jwt?.summary.tiers ?? [])]);
+  return new Set([
+    DEFAULT_TIER,
+    ...config.apiKeys.map((k) => k.tier),
+    ...config.apiKeyTiers,
+    ...(config.jwt?.summary.tiers ?? []),
+  ]);
+}
+
+/**
+ * Tiers a key issued from the console may be given: the file's API-key
+ * tiers, apiKeyTiers, and "default" (the route's own limit). JWT-only tiers
+ * are left out on purpose: they are selected by a token claim, not a key.
+ */
+export function issuableTiers(config: GatewayConfig): string[] {
+  return [...new Set([DEFAULT_TIER, ...config.apiKeys.map((k) => k.tier), ...config.apiKeyTiers])];
 }
 
 /** Same fallback as the request path: a tier with no override on this route uses the route's own limit. */
@@ -111,11 +139,13 @@ function limiterFor(policy: RoutePolicy, tier: string): InspectableLimiter {
 }
 
 /** A human label for a client identity, naming API keys from the config instead of showing a hash. */
-export function describeClient(client: string, config: GatewayConfig): string {
+export function describeClient(client: string, config: GatewayConfig, keys?: KeyStore): string {
   if (client.startsWith("key:")) {
     const hash = client.slice(4);
     const entry = config.apiKeys.find((k) => k.sha256 === hash);
-    return entry ? `API key "${entry.name}"` : `unlisted API key ${hash.slice(0, 8)}`;
+    if (entry) return `API key "${entry.name}"`;
+    const managed = keys?.get(hash);
+    return managed ? `API key "${managed.name}"` : `unlisted API key ${hash.slice(0, 8)}`;
   }
   if (client.startsWith("ip:")) return `IP ${client.slice(3)}`;
   if (client.startsWith("hdr:")) return `header ${client.slice(4)}`;
@@ -152,15 +182,16 @@ interface Target {
  * console's dropdown; the operator never handles the customer's secret), or
  * an explicit tier plus client identity as it appears in the clients list.
  */
-function resolveTarget(view: AdminView, routeId: string, input: Record<string, unknown>): Target {
+function resolveTarget(view: AdminView, routeId: string, input: Record<string, unknown>, keys?: KeyStore): Target {
   const route = view.config.routes.find((r) => r.id === routeId);
   const policy = view.policies.get(routeId);
   if (!route || !policy) throw new BadRequest(`No route with id "${routeId}"`, 404);
 
   if (input.apiKey !== undefined) {
     if (typeof input.apiKey !== "string") throw new BadRequest(`"apiKey" must be the name of an entry in apiKeys`);
-    const entry = view.config.apiKeys.find((k) => k.name === input.apiKey);
-    if (!entry) throw new BadRequest(`No API key named "${input.apiKey}" in the config`, 404);
+    const entry =
+      view.config.apiKeys.find((k) => k.name === input.apiKey) ?? keys?.snapshot().find((k) => k.name === input.apiKey);
+    if (!entry) throw new BadRequest(`No API key named "${input.apiKey}"`, 404);
     return { route, policy, tier: entry.tier, client: `key:${entry.sha256}` };
   }
 
@@ -186,12 +217,12 @@ function resolveTarget(view: AdminView, routeId: string, input: Record<string, u
   return { route, policy, tier, client };
 }
 
-function overrideJson(o: Override, config: GatewayConfig, now = Date.now()) {
+function overrideJson(o: Override, config: GatewayConfig, keys?: KeyStore, now = Date.now()) {
   return {
     route: o.route,
     tier: o.tier,
     client: o.client,
-    label: describeClient(o.client, config),
+    label: describeClient(o.client, config, keys),
     limit: o.limit,
     windowSeconds: o.windowSeconds,
     blocked: o.limit === 0,
@@ -204,15 +235,21 @@ function overrideJson(o: Override, config: GatewayConfig, now = Date.now()) {
   };
 }
 
-function budgetJson(target: Target, snapshot: BudgetSnapshot, config: GatewayConfig, override?: Override) {
+function budgetJson(
+  target: Target,
+  snapshot: BudgetSnapshot,
+  config: GatewayConfig,
+  override?: Override,
+  keys?: KeyStore
+) {
   return {
     route: target.route.id,
     tier: target.tier,
     client: target.client,
-    label: describeClient(target.client, config),
+    label: describeClient(target.client, config, keys),
     ...snapshot,
     limited: snapshot.remaining < 1,
-    ...(override ? { override: overrideJson(override, config) } : {}),
+    ...(override ? { override: overrideJson(override, config, keys) } : {}),
   };
 }
 
@@ -336,8 +373,17 @@ export function createAdminRouter(options: AdminOptions): Router {
         redis: options.redisStatus(),
         config: { version: view.version, loadedAt: view.loadedAt.toISOString(), source: view.config.source },
         routes: view.config.routes.map(routeSummary),
-        apiKeys: view.config.apiKeys.map((k) => ({ name: k.name, tier: k.tier, sha256Prefix: k.sha256.slice(0, 8) })),
+        apiKeys: [
+          ...view.config.apiKeys.map((k) => ({ name: k.name, tier: k.tier, sha256Prefix: k.sha256.slice(0, 8), source: "config" })),
+          ...(options.keys?.snapshot() ?? []).map((k) => ({
+            name: k.name,
+            tier: k.tier,
+            sha256Prefix: k.sha256.slice(0, 8),
+            source: "managed",
+          })),
+        ],
         tiers: [...knownTiers(view.config)],
+        keyIssuing: options.keys ? { tiers: issuableTiers(view.config), max: MAX_MANAGED_KEYS } : null,
         ...(view.config.jwt ? { jwt: view.config.jwt.summary } : {}),
         warnings: view.config.warnings,
       };
@@ -380,7 +426,7 @@ export function createAdminRouter(options: AdminOptions): Router {
         budgets.forEach(({ snapshot, override }, i) => {
           if (!snapshot.tracked) return;
           const client = keys[i]!.slice(prefix.length + tier.length + 1);
-          clients.push(budgetJson({ route, policy, tier, client }, snapshot, view.config, override));
+          clients.push(budgetJson({ route, policy, tier, client }, snapshot, view.config, override, options.keys));
         });
       }
       // Most constrained first: that is who the support ticket is about. A
@@ -403,11 +449,11 @@ export function createAdminRouter(options: AdminOptions): Router {
     "/api/routes/:route/budget",
     api("budget", async (req) => {
       const view = options.view();
-      const target = resolveTarget(view, String(req.params.route), req.query as Record<string, unknown>);
+      const target = resolveTarget(view, String(req.params.route), req.query as Record<string, unknown>, options.keys);
       const [budget] = await peekBudgets(target.policy, target.tier, [
         `${target.route.id}:${target.tier}:${target.client}`,
       ], options.overrides);
-      return budgetJson(target, budget!.snapshot, view.config, budget!.override);
+      return budgetJson(target, budget!.snapshot, view.config, budget!.override, options.keys);
     })
   );
 
@@ -420,7 +466,7 @@ export function createAdminRouter(options: AdminOptions): Router {
       if (typeof req.body !== "object" || req.body === null) {
         throw new BadRequest(`send a JSON body like {"tier": "default", "client": "ip:203.0.113.7"} or {"apiKey": "acme"}`);
       }
-      const target = resolveTarget(view, String(req.params.route), req.body as Record<string, unknown>);
+      const target = resolveTarget(view, String(req.params.route), req.body as Record<string, unknown>, options.keys);
       const limiter = limiterFor(target.policy, target.tier);
       const key = `${target.route.id}:${target.tier}:${target.client}`;
       const deleted = await limiter.reset(key);
@@ -428,10 +474,10 @@ export function createAdminRouter(options: AdminOptions): Router {
       // should be findable in the logs afterwards.
       console.log(
         `[admin] budget reset: route=${target.route.id} tier=${target.tier} ` +
-          `client=${describeClient(target.client, view.config)} (${deleted ? "state deleted" : "already full"})`
+          `client=${describeClient(target.client, view.config, options.keys)} (${deleted ? "state deleted" : "already full"})`
       );
       const [budget] = await peekBudgets(target.policy, target.tier, [key], options.overrides);
-      return { reset: deleted > 0, ...budgetJson(target, budget!.snapshot, view.config, budget!.override) };
+      return { reset: deleted > 0, ...budgetJson(target, budget!.snapshot, view.config, budget!.override, options.keys) };
     })
   );
 
@@ -442,7 +488,7 @@ export function createAdminRouter(options: AdminOptions): Router {
     api("overrides", async () => {
       const view = options.view();
       const list = await options.overrides.list();
-      return { overrides: list.map((o) => overrideJson(o, view.config)) };
+      return { overrides: list.map((o) => overrideJson(o, view.config, options.keys)) };
     })
   );
 
@@ -458,7 +504,7 @@ export function createAdminRouter(options: AdminOptions): Router {
         );
       }
       const body = req.body as Record<string, unknown>;
-      const target = resolveTarget(view, String(req.params.route), body);
+      const target = resolveTarget(view, String(req.params.route), body, options.keys);
       const maxLimit = target.route.algorithm === "sliding-window" ? MAX_SLIDING_WINDOW_OVERRIDE : MAX_OVERRIDE_LIMIT;
       if (target.route.algorithm === "sliding-window" && typeof body.limit === "number" && body.limit > maxLimit) {
         throw new BadRequest(
@@ -509,12 +555,12 @@ export function createAdminRouter(options: AdminOptions): Router {
       // findable in the logs afterwards, with the reason the operator gave.
       console.log(
         `[admin] override ${replaced ? "replaced" : "set"}: route=${target.route.id} tier=${target.tier} ` +
-          `client=${describeClient(target.client, view.config)} ` +
+          `client=${describeClient(target.client, view.config, options.keys)} ` +
           `${limit === 0 ? "BLOCKED" : `limit=${limit}/${windowSeconds}s`} for ${durationSeconds}s` +
           (reason ? ` reason=${JSON.stringify(reason)}` : "") +
           (reset ? " (budget reset)" : "")
       );
-      return { replaced, reset, override: overrideJson(override, view.config, now) };
+      return { replaced, reset, override: overrideJson(override, view.config, options.keys, now) };
     })
   );
 
@@ -532,15 +578,190 @@ export function createAdminRouter(options: AdminOptions): Router {
         if (typeof query.client !== "string" || query.client === "") throw new BadRequest(`"client" is required`);
         target = { route: routeId, tier, client: query.client };
       } else {
-        const resolved = resolveTarget(view, routeId, query);
+        const resolved = resolveTarget(view, routeId, query, options.keys);
         target = { route: resolved.route.id, tier: resolved.tier, client: resolved.client };
       }
       const removed = await options.overrides.remove(target);
       console.log(
         `[admin] override removed: route=${target.route} tier=${target.tier} ` +
-          `client=${describeClient(target.client, view.config)} (${removed ? "was active" : "none found"})`
+          `client=${describeClient(target.client, view.config, options.keys)} (${removed ? "was active" : "none found"})`
       );
       return { removed, route: target.route, tier: target.tier, client: target.client };
+    })
+  );
+
+  // API keys issued from the console. The plaintext key exists in exactly
+  // one place: the response to the POST that created it. Redis, the logs,
+  // the list below and every other response carry only its hash (or the
+  // first 16 hex characters of it, as the key's public id).
+  const keys = options.keys;
+  const requireKeys = (): KeyStore => {
+    if (!keys) throw new BadRequest("Key issuing is not enabled on this gateway", 404);
+    return keys;
+  };
+  const keyJson = (k: ManagedKey, config: GatewayConfig, now = Date.now()) => ({
+    id: keyId(k.sha256),
+    name: k.name,
+    tier: k.tier,
+    source: "managed" as const,
+    sha256Prefix: k.sha256.slice(0, 8),
+    createdAt: new Date(k.createdAt).toISOString(),
+    expiresAt: k.expiresAt === undefined ? null : new Date(k.expiresAt).toISOString(),
+    expiresInMs: k.expiresAt === undefined ? null : Math.max(0, k.expiresAt - now),
+    createdBy: k.createdBy,
+    note: k.note,
+    // A tier removed from the config since the key was issued: the key still
+    // works, on each route's own limit, and the console says so.
+    tierInConfig: issuableTiers(config).includes(k.tier),
+  });
+  const tierFor = (config: GatewayConfig, value: unknown): string => {
+    const tiers = issuableTiers(config);
+    const tier = value === undefined || value === "" ? DEFAULT_TIER : value;
+    if (typeof tier !== "string" || !tiers.includes(tier)) {
+      throw new BadRequest(
+        `"tier" must be one of: ${tiers.join(", ")}. Add a tier to "apiKeyTiers" in the config file to issue keys on it.`
+      );
+    }
+    return tier;
+  };
+  const noteFrom = (value: unknown): string => {
+    try {
+      return cleanReason(value);
+    } catch (err) {
+      throw new BadRequest((err as Error).message.replace('"reason"', '"note"'));
+    }
+  };
+  const nameTaken = (config: GatewayConfig, list: ManagedKey[], name: string, except?: string) =>
+    config.apiKeys.some((k) => k.name === name) || list.some((k) => k.name === name && k.sha256 !== except);
+
+  router.get(
+    "/api/keys",
+    api("keys", async () => {
+      const store = requireKeys();
+      const view = options.view();
+      const list = await store.list();
+      return {
+        keys: [
+          ...view.config.apiKeys.map((k) => ({
+            id: null,
+            name: k.name,
+            tier: k.tier,
+            source: "config" as const,
+            sha256Prefix: k.sha256.slice(0, 8),
+          })),
+          ...list.map((k) => keyJson(k, view.config)),
+        ],
+        tiers: issuableTiers(view.config),
+        managed: list.length,
+        max: MAX_MANAGED_KEYS,
+      };
+    })
+  );
+
+  router.post(
+    "/api/keys",
+    gate("key_create"),
+    express.json({ limit: "4kb" }),
+    api("key_create", async (req, res) => {
+      const store = requireKeys();
+      const view = options.view();
+      if (typeof req.body !== "object" || req.body === null) {
+        throw new BadRequest(`send a JSON body like {"name": "acme-production", "tier": "pro", "expiresInDays": 90}`);
+      }
+      const body = req.body as Record<string, unknown>;
+      let name: string;
+      try {
+        name = cleanKeyName(body.name);
+      } catch (err) {
+        throw new BadRequest((err as Error).message);
+      }
+      const tier = tierFor(view.config, body.tier);
+      const days =
+        body.expiresInDays === undefined || body.expiresInDays === null
+          ? undefined
+          : integerIn("expiresInDays", body.expiresInDays, 1, MAX_KEY_LIFETIME_DAYS);
+      const note = noteFrom(body.note);
+      const list = await store.list();
+      if (list.length >= MAX_MANAGED_KEYS) {
+        throw new BadRequest(`${MAX_MANAGED_KEYS} keys are already issued; revoke unused ones first`, 409);
+      }
+      if (nameTaken(view.config, list, name)) {
+        throw new BadRequest(`An API key named "${name}" already exists; names must be unique so logs and the console stay unambiguous`, 409);
+      }
+      const plaintext = generateApiKey();
+      const now = Date.now();
+      const entry: ManagedKey = {
+        sha256: sha256Hex(plaintext),
+        name,
+        tier,
+        createdAt: now,
+        ...(days !== undefined ? { expiresAt: now + days * 86_400_000 } : {}),
+        createdBy: options.instanceId,
+        note,
+      };
+      await store.put(entry);
+      console.log(
+        `[admin] api key issued: name=${JSON.stringify(name)} id=${keyId(entry.sha256)} tier=${tier}` +
+          (days !== undefined ? ` expires in ${days}d` : " no expiry")
+      );
+      res.status(201);
+      return {
+        key: plaintext,
+        warning: "This is the only time the key is shown. Store it now; the gateway keeps only its SHA-256.",
+        ...keyJson(entry, view.config, now),
+      };
+    })
+  );
+
+  router.patch(
+    "/api/keys/:id",
+    gate("key_update"),
+    express.json({ limit: "4kb" }),
+    api("key_update", async (req) => {
+      const store = requireKeys();
+      const view = options.view();
+      const existing = await store.findById(String(req.params.id));
+      if (!existing) throw new BadRequest(`No issued API key with id "${String(req.params.id)}"`, 404);
+      if (typeof req.body !== "object" || req.body === null) {
+        throw new BadRequest(`send a JSON body like {"tier": "pro"}`);
+      }
+      const body = req.body as Record<string, unknown>;
+      for (const field of Object.keys(body)) {
+        if (!["name", "tier", "note"].includes(field)) {
+          throw new BadRequest(`"${field}" cannot be changed; only name, tier and note can (issue a new key to change its expiry)`);
+        }
+      }
+      const updated: ManagedKey = { ...existing };
+      if (body.name !== undefined) {
+        try {
+          updated.name = cleanKeyName(body.name);
+        } catch (err) {
+          throw new BadRequest((err as Error).message);
+        }
+        if (nameTaken(view.config, await store.list(), updated.name, existing.sha256)) {
+          throw new BadRequest(`An API key named "${updated.name}" already exists`, 409);
+        }
+      }
+      if (body.tier !== undefined) updated.tier = tierFor(view.config, body.tier);
+      if (body.note !== undefined) updated.note = noteFrom(body.note);
+      await store.put(updated);
+      console.log(
+        `[admin] api key updated: id=${keyId(existing.sha256)} name=${JSON.stringify(updated.name)}` +
+          (updated.tier !== existing.tier ? ` tier ${existing.tier} -> ${updated.tier}` : "")
+      );
+      return keyJson(updated, view.config);
+    })
+  );
+
+  router.delete(
+    "/api/keys/:id",
+    api("key_revoke", async (req) => {
+      const store = requireKeys();
+      const existing = await store.findById(String(req.params.id));
+      if (!existing) throw new BadRequest(`No issued API key with id "${String(req.params.id)}"`, 404);
+      const removed = await store.remove(existing.sha256);
+      console.log(`[admin] api key revoked: id=${keyId(existing.sha256)} name=${JSON.stringify(existing.name)}`);
+      return { revoked: removed, id: keyId(existing.sha256), name: existing.name };
     })
   );
 
