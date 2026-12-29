@@ -738,9 +738,8 @@ milliseconds from *now*. That's the actual trade-off, measured, not just describ
 The cost sliding window pays for that correctness: memory. It stores one sorted-set
 entry per request in the trailing window, vs. fixed window's single integer. For a
 high-limit, high-traffic key, that's a real difference worth knowing before picking
-one in an interview — "sliding window is strictly better" isn't the right answer;
-"sliding window is more correct at the boundary but costs O(requests-in-window)
-memory instead of O(1)" is.
+one. Sliding window isn't strictly better: it is more correct at the boundary but
+costs O(requests-in-window) memory instead of O(1).
 
 ### 3. Fail open, not closed — and "fail open" is a latency claim, not just a status code
 
